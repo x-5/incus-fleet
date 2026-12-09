@@ -97,10 +97,7 @@ func (a *API) enqueueHostTask(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	createdBy := "unknown"
-	if session, ok := sessionFromContext(r.Context()); ok && session.Username != "" {
-		createdBy = session.Username
-	}
+	createdBy := callerActor(r.Context(), "unknown")
 
 	now := time.Now().UTC()
 	task := &store.HostTask{

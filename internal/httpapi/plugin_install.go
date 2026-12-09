@@ -319,11 +319,11 @@ func (a *API) installPlugin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	session, _ := sessionFromContext(r.Context())
+	caller, _ := callerFromContext(r.Context())
 	token, secret, err := a.auth.CreateAPIToken(r.Context(), auth.CreateTokenRequest{
 		Name:     "plugin-" + item.ID,
-		UserID:   session.UserID,
-		Username: session.Username,
+		UserID:   caller.userID,
+		Username: caller.username,
 		Scopes:   []auth.Scope{auth.ScopeReadPlugins},
 		PluginID: item.ID,
 		TTL:      0,

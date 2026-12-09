@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -54,24 +53,28 @@ func toTokenResponse(token *auth.APIToken) apiTokenResponse {
 	}
 }
 
-// listAPITokens returns tokens. Administrators see every token; other accounts
-// see only their own.
+// listAPITokens returns tokens. Administrator sessions see every token; other
+// accounts and API token principals see only their own.
 func (a *API) listAPITokens(w http.ResponseWriter, r *http.Request) {
 	if !a.auth.APITokensEnabled() {
 		writeError(w, http.StatusServiceUnavailable, "tokens_disabled", "api tokens are not configured")
 		return
 	}
 
-	session, _ := sessionFromContext(r.Context())
+	caller, ok := callerFromContext(r.Context())
+	if !ok || caller.userID == "" {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
 
 	var (
 		tokens []*auth.APIToken
 		err    error
 	)
-	if session.Role.CanAdmin() {
+	if caller.isAdmin {
 		tokens, err = a.auth.ListAPITokens(r.Context())
 	} else {
-		tokens, err = a.auth.ListAPITokensForUser(r.Context(), session.UserID)
+		tokens, err = a.auth.ListAPITokensForUser(r.Context(), caller.userID)
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "could not list tokens")
@@ -98,11 +101,15 @@ func (a *API) createAPIToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	session, _ := sessionFromContext(r.Context())
-	userID := session.UserID
-	// Only an administrator may mint tokens for another account.
-	if req.UserID != "" && req.UserID != session.UserID {
-		if !session.Role.CanAdmin() {
+	caller, ok := callerFromContext(r.Context())
+	if !ok || caller.userID == "" {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	userID := caller.userID
+	// Only an administrator session may mint tokens for another account.
+	if req.UserID != "" && req.UserID != caller.userID {
+		if !caller.isAdmin {
 			writeError(w, http.StatusForbidden, "forbidden", "administrator role required to issue tokens for other accounts")
 			return
 		}
@@ -110,8 +117,13 @@ func (a *API) createAPIToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	scopes := make([]auth.Scope, 0, len(req.Scopes))
-	for _, scope := range req.Scopes {
-		scopes = append(scopes, auth.Scope(scope))
+	for _, raw := range req.Scopes {
+		scope := auth.Scope(raw)
+		if !scope.Valid() {
+			writeError(w, http.StatusBadRequest, "invalid_request", "auth: invalid api token request: unknown scope "+raw)
+			return
+		}
+		scopes = append(scopes, scope)
 	}
 
 	var ttl time.Duration
@@ -119,10 +131,11 @@ func (a *API) createAPIToken(w http.ResponseWriter, r *http.Request) {
 		ttl = time.Duration(req.TTLSeconds) * time.Second
 	}
 
-	// Non-administrators may never mint a scope beyond what they hold.
-	if !session.Role.CanAdmin() {
+	// Non-administrators and API token callers may never mint a scope beyond
+	// what they hold.
+	if !caller.isAdmin {
 		granted := auth.Scopes(scopes)
-		if !granted.SubsetOf(sessionScopes(session)) {
+		if !granted.SubsetOf(caller.scopes) {
 			writeError(w, http.StatusForbidden, "forbidden", "requested scopes exceed your own permissions")
 			return
 		}
@@ -131,7 +144,7 @@ func (a *API) createAPIToken(w http.ResponseWriter, r *http.Request) {
 	token, secret, err := a.auth.CreateAPIToken(r.Context(), auth.CreateTokenRequest{
 		Name:       req.Name,
 		UserID:     userID,
-		Username:   session.Username,
+		Username:   caller.username,
 		Scopes:     scopes,
 		TTL:        ttl,
 		PluginID:   req.PluginID,
@@ -153,8 +166,8 @@ func (a *API) createAPIToken(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// revokeAPIToken deletes a token. Administrators may revoke any token; other
-// accounts only their own.
+// revokeAPIToken deletes a token. Administrator sessions may revoke any token;
+// other accounts and API token principals only their own.
 func (a *API) revokeAPIToken(w http.ResponseWriter, r *http.Request) {
 	if !a.auth.APITokensEnabled() {
 		writeError(w, http.StatusServiceUnavailable, "tokens_disabled", "api tokens are not configured")
@@ -162,10 +175,14 @@ func (a *API) revokeAPIToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := r.PathValue("id")
-	session, _ := sessionFromContext(r.Context())
+	caller, ok := callerFromContext(r.Context())
+	if !ok || caller.userID == "" {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
 
-	if !session.Role.CanAdmin() {
-		own, err := a.auth.ListAPITokensForUser(r.Context(), session.UserID)
+	if !caller.isAdmin {
+		own, err := a.auth.ListAPITokensForUser(r.Context(), caller.userID)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error", "could not verify token ownership")
 			return
@@ -229,12 +246,14 @@ func sessionScopes(session auth.Session) auth.Scopes {
 			auth.ScopeReadMigrations, auth.ScopeWriteMigrations,
 			auth.ScopeReadOwnTokens,
 		}
-	default:
+	case auth.RoleViewer:
 		return auth.Scopes{
 			auth.ScopeReadClusters, auth.ScopeReadInstances, auth.ScopeReadAgents,
 			auth.ScopeReadMetrics, auth.ScopeReadAudit, auth.ScopeReadPlugins,
 			auth.ScopeReadAssets, auth.ScopeReadMigrations, auth.ScopeReadOwnTokens,
 		}
+	default:
+		return nil
 	}
 }
 
@@ -280,15 +299,4 @@ func (a *API) requireScope(scope auth.Scope, next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r.WithContext(withSession(r.Context(), session)))
 	})
-}
-
-// ctxPrincipalKey carries an authenticated API token principal.
-type ctxPrincipalKey struct{}
-
-func withPrincipal(ctx context.Context, p auth.Principal) context.Context {
-	return context.WithValue(ctx, ctxPrincipalKey{}, p)
-}
-
-func withSession(ctx context.Context, session auth.Session) context.Context {
-	return context.WithValue(ctx, ctxSessionKey{}, session)
 }

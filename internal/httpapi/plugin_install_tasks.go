@@ -75,11 +75,7 @@ func (a *API) submitInstallTask(w http.ResponseWriter, r *http.Request, req plug
 		return
 	}
 
-	session, hasSession := sessionFromContext(r.Context())
-	owner := "admin"
-	if hasSession {
-		owner = session.Username
-	}
+	owner := callerActor(r.Context(), "admin")
 	// The catalog entry carries the deployment image alias (for built-ins
 	// "vm-oci", "vmlogs-oci", …) while the manifest reference is a portable
 	// placeholder such as example.com/plugins/vmlogs:1.0.0. Prefer the catalog

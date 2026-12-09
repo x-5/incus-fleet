@@ -74,21 +74,29 @@ func (a *API) createUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The shared bootstrap token may create accounts only until the first one
-	// exists. Afterwards account creation requires the administrator role.
-	session, _ := sessionFromContext(r.Context())
-	if session.UserID == "bootstrap" {
-		users, err := a.store.ListUsers(r.Context())
-		if err != nil {
-			a.serviceError(w, r, err)
+	// exists. Afterwards account creation requires an administrator session or
+	// an API token holding write:users.
+	if principal, ok := principalFromContext(r.Context()); ok {
+		if !principal.HasScope(auth.ScopeWriteUsers) {
+			writeError(w, http.StatusForbidden, "forbidden", "token lacks scope "+string(auth.ScopeWriteUsers))
 			return
 		}
-		if len(users) > 0 {
-			writeError(w, http.StatusForbidden, "forbidden", "the bootstrap token cannot create more accounts")
+	} else {
+		session, _ := sessionFromContext(r.Context())
+		if session.UserID == "bootstrap" {
+			users, err := a.store.ListUsers(r.Context())
+			if err != nil {
+				a.serviceError(w, r, err)
+				return
+			}
+			if len(users) > 0 {
+				writeError(w, http.StatusForbidden, "forbidden", "the bootstrap token cannot create more accounts")
+				return
+			}
+		} else if !session.Role.CanAdmin() {
+			writeError(w, http.StatusForbidden, "forbidden", "administrator role required")
 			return
 		}
-	} else if !session.Role.CanAdmin() {
-		writeError(w, http.StatusForbidden, "forbidden", "administrator role required")
-		return
 	}
 
 	username := strings.TrimSpace(req.Username)

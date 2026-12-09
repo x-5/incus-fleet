@@ -144,11 +144,7 @@ func (a *API) putPluginWiring(w http.ResponseWriter, r *http.Request) {
 		changed = append(changed, key)
 	}
 
-	session, hasSession := sessionFromContext(r.Context())
-	actor := "admin"
-	if hasSession {
-		actor = session.Username
-	}
+	actor := callerActor(r.Context(), "admin")
 	_ = a.store.RecordHostAudit(context.Background(), &store.HostAudit{
 		ID: store.NewID(), At: time.Now().UTC(), Actor: actor,
 		SourceIP: requestIP(r), Action: "plugin.wiring.update",

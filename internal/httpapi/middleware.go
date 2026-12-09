@@ -25,32 +25,6 @@ func (a *API) requireAuth(next http.Handler) http.Handler {
 	})
 }
 
-// requireWriter rejects read-only roles on mutating endpoints.
-func (a *API) requireWriter(next http.Handler) http.Handler {
-	return a.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		session, ok := sessionFromContext(r.Context())
-		if !ok || !session.Role.CanWrite() {
-			writeError(w, http.StatusForbidden, "forbidden", "this account is read-only")
-			return
-		}
-
-		next.ServeHTTP(w, r)
-	}))
-}
-
-// requireAdmin restricts an endpoint to administrators.
-func (a *API) requireAdmin(next http.Handler) http.Handler {
-	return a.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		session, ok := sessionFromContext(r.Context())
-		if !ok || !session.Role.CanAdmin() {
-			writeError(w, http.StatusForbidden, "forbidden", "administrator role required")
-			return
-		}
-
-		next.ServeHTTP(w, r)
-	}))
-}
-
 // authenticate resolves the caller identity. It accepts the bootstrap bearer
 // token (only while no local account exists) and the session cookie.
 func (a *API) authenticate(r *http.Request) (auth.Session, bool) {
@@ -68,13 +42,85 @@ func (a *API) authenticate(r *http.Request) (auth.Session, bool) {
 	return a.auth.Session(r.Context(), cookie.Value)
 }
 
+// callerIdentity normalizes the authenticated caller whether the request came
+// from a browser session (including the bootstrap credential) or a scoped API
+// token.
+type callerIdentity struct {
+	userID   string
+	username string
+	isAdmin  bool
+	scopes   auth.Scopes
+}
+
 // ctxSessionKey carries the authenticated session for authorization checks.
 type ctxSessionKey struct{}
 
-// sessionFromContext returns the session attached by requireAuth.
+// ctxPrincipalKey carries an authenticated API token principal.
+type ctxPrincipalKey struct{}
+
+func withSession(ctx context.Context, session auth.Session) context.Context {
+	return context.WithValue(ctx, ctxSessionKey{}, session)
+}
+
+func withPrincipal(ctx context.Context, p auth.Principal) context.Context {
+	return context.WithValue(ctx, ctxPrincipalKey{}, p)
+}
+
+// sessionFromContext returns the session attached by requireAuth or requireScope.
 func sessionFromContext(ctx context.Context) (auth.Session, bool) {
 	session, ok := ctx.Value(ctxSessionKey{}).(auth.Session)
 	return session, ok
+}
+
+// principalFromContext returns the API token principal attached by requireScope.
+func principalFromContext(ctx context.Context) (auth.Principal, bool) {
+	principal, ok := ctx.Value(ctxPrincipalKey{}).(auth.Principal)
+	return principal, ok
+}
+
+// callerFromContext resolves the authenticated caller from either a browser
+// session or an API token principal. API tokens are never elevated to admin
+// sessions and remain bounded to their own user id and granted scopes.
+func callerFromContext(ctx context.Context) (callerIdentity, bool) {
+	if session, ok := sessionFromContext(ctx); ok {
+		return callerIdentity{
+			userID:   session.UserID,
+			username: session.Username,
+			isAdmin:  session.Role.CanAdmin(),
+			scopes:   sessionScopes(session),
+		}, true
+	}
+	if principal, ok := principalFromContext(ctx); ok {
+		return callerIdentity{
+			userID:   principal.UserID,
+			username: principal.Username,
+			isAdmin:  false,
+			scopes:   principal.Scopes,
+		}, true
+	}
+
+	return callerIdentity{}, false
+}
+
+// callerActor returns a non-empty actor label for audit and task records from
+// the authenticated session or API token principal, falling back when none is
+// attached.
+func callerActor(ctx context.Context, fallback string) string {
+	if session, ok := sessionFromContext(ctx); ok && strings.TrimSpace(session.Username) != "" {
+		return session.Username
+	}
+	if principal, ok := principalFromContext(ctx); ok {
+		switch {
+		case strings.TrimSpace(principal.Username) != "":
+			return principal.Username
+		case strings.TrimSpace(principal.PluginID) != "":
+			return "plugin:" + principal.PluginID
+		case strings.TrimSpace(principal.UserID) != "":
+			return principal.UserID
+		}
+	}
+
+	return fallback
 }
 
 func (a *API) logging(next http.Handler) http.Handler {

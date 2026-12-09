@@ -151,11 +151,7 @@ func (a *API) pluginEntryByID(id string) (config.PluginEntry, bool) {
 }
 
 func (a *API) recordPluginActivity(r *http.Request, pluginID, action, detail string) {
-	session, hasSession := sessionFromContext(r.Context())
-	actor := "admin"
-	if hasSession {
-		actor = session.Username
-	}
+	actor := callerActor(r.Context(), "admin")
 	_ = a.store.RecordHostAudit(context.Background(), &store.HostAudit{
 		ID: store.NewID(), At: time.Now().UTC(), Actor: actor,
 		SourceIP: requestIP(r), Action: action, Result: "succeeded", Detail: detail,
