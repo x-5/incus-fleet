@@ -1130,6 +1130,25 @@ incus list
 incus info --show-log <instance>
 ```
 
+## Container and K3s deployment
+
+The repository ships a multi-target non-root [`Dockerfile`](../../Dockerfile) with four targets (published for `linux/amd64` and `linux/arm64` to GHCR on `main` and tagged releases):
+
+| Target | Image | Base & User | Purpose |
+| --- | --- | --- | --- |
+| `all-in-one` (default) | `incus-fleet` | `alpine:3.21`, `UID 10001` | Embedded Vue UI + `xorriso` + `/var/lib/incus-fleet` for single-container Docker / Compose |
+| `server` | `incus-fleet-server` | `alpine:3.21`, `UID 10001` | API-only (`-tags noui`) + `xorriso` for panel-separated deployments |
+| `web` | `incus-fleet-web` | `nginx-unprivileged`, `UID 101` | Stateless separated Vue panel on `:8080`, proxies `/api/` (including WebSockets & unbuffered uploads) and `/plugin-ui/` to `API_UPSTREAM`; compatible with `readOnlyRootFilesystem: true` |
+| `stateless` | `incus-fleet-stateless` | `scratch`, `UID 65532` | K3s Restricted PSS image (zero shell, built-in `-healthcheck`, zero local state); serves embedded UI by default or API-only with `INCUS_FLEET_DISABLE_UI=true` |
+
+Ready-to-adapt examples:
+
+- All-in-one non-root Compose: [`deploy/docker/compose.yaml`](../../deploy/docker/compose.yaml)
+- Separated panel + API Compose: [`deploy/docker/compose.separated.yaml`](../../deploy/docker/compose.separated.yaml)
+- K3s stateless non-root + separated panel manifest: [`deploy/k3s/deployment.yaml`](../../deploy/k3s/deployment.yaml)
+
+For K3s stateless deployments, use an external PostgreSQL or rqlite database (sessions move into the shared database automatically) and mount `/tmp` as an `emptyDir`. Keep `replicas: 1` if host-agent WebSockets (`:8444`) are enabled without a stateful Raft mesh, and configure external VictoriaMetrics/Prometheus for persistent metrics across pod restarts.
+
 ## Security checklist
 
 - [ ] Example files unchanged except placeholders removed

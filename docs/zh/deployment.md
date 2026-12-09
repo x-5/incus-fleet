@@ -985,6 +985,25 @@ incus list
 incus info --show-log <instance>
 ```
 
+## 容器与 K3s 部署
+
+仓库根目录提供多目标非 root [`Dockerfile`](../../Dockerfile)，包含 4 个目标镜像（在 `main` 推送与 `v*` 发版标签时自动构建 `linux/amd64` 与 `linux/arm64` 多架构镜像并推送至 GHCR）：
+
+| Target | 镜像名 | 基础镜像与用户 | 用途 |
+| --- | --- | --- | --- |
+| `all-in-one`（默认） | `incus-fleet` | `alpine:3.21`，`UID 10001` | 内嵌 Vue UI + `xorriso` + `/var/lib/incus-fleet`，适合单容器 Docker / Compose |
+| `server` | `incus-fleet-server` | `alpine:3.21`，`UID 10001` | 纯后端 API（`-tags noui`）+ `xorriso`，用于与 `web` 面板分离部署 |
+| `web` | `incus-fleet-web` | `nginx-unprivileged`，`UID 101` | 独立无状态 Vue 面板（监听 `:8080`），将 `/api/`（含 WebSocket 与无缓冲大文件上传）和 `/plugin-ui/` 反代至 `API_UPSTREAM`，原生兼容 `readOnlyRootFilesystem: true` |
+| `stateless` | `incus-fleet-stateless` | `scratch`，`UID 65532` | K3s Restricted PSS 专用无状态镜像（零 shell、内置 `-healthcheck`、零本地状态目录）；默认带 UI，设 `INCUS_FLEET_DISABLE_UI=true` 即切换为纯 API 配合 `web` 分离部署 |
+
+可直接参考的部署示例：
+
+- 一体化非 root Compose：[`deploy/docker/compose.yaml`](../../deploy/docker/compose.yaml)
+- 前后端面板分离非 root Compose：[`deploy/docker/compose.separated.yaml`](../../deploy/docker/compose.separated.yaml)
+- K3s 无状态非 root + 面板分离清单：[`deploy/k3s/deployment.yaml`](../../deploy/k3s/deployment.yaml)
+
+在 K3s 无状态场景下，请使用外部 PostgreSQL 或 rqlite 数据库（会话会自动写入共享库，无需粘性会话），并将 `/tmp` 挂载为 `emptyDir`。若启用了宿主机 Agent WebSocket 网关（`:8444`）且未以 `StatefulSet` 运行 Raft Mesh，请保持 `replicas: 1`；若需跨 Pod 重建保留历史曲线，建议配合外部 VictoriaMetrics/Prometheus。
+
 ## 安全检查清单
 
 - [ ] 示例文件除替换占位符外未作修改

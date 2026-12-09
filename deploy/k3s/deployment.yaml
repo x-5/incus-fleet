@@ -1,0 +1,261 @@
+# K3s stateless non-root deployment (Kubernetes Restricted Pod Security Standard).
+#
+# Prerequisites (create out-of-band before applying):
+#   1. External PostgreSQL or rqlite database (shared DB stores sessions & state).
+#   2. ConfigMap "incus-fleet-config" with key "config.yaml" pointing at the
+#      external DB and mounted cluster certificates under /etc/incus-fleet/certs.
+#   3. Secret "incus-fleet-secrets" with keys:
+#        - auth-token
+#        - database-dsn
+#        - bootstrap-admin-username (optional)
+#        - bootstrap-admin-password (optional)
+#   4. Secret "incus-fleet-certs" containing Incus client TLS cert/key files.
+#
+# Notes for K3s:
+#   - Use replicas: 1 if host-agent WebSockets (:8444) are enabled without Raft
+#     mesh (agent connections live in process memory).
+#   - To run a single-Deployment stateless pod with embedded UI, remove the
+#     incus-fleet-web Deployment/Service below, set INCUS_FLEET_DISABLE_UI="false",
+#     and point the Ingress directly at incus-fleet-stateless.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: incus-fleet-stateless
+  labels:
+    app.kubernetes.io/name: incus-fleet
+    app.kubernetes.io/component: control-plane
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: incus-fleet
+      app.kubernetes.io/component: control-plane
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: incus-fleet
+        app.kubernetes.io/component: control-plane
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: incus-fleet
+          image: ghcr.io/x-5/incus-fleet-stateless:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: agent
+              containerPort: 8444
+              protocol: TCP
+          env:
+            - name: INCUS_FLEET_CONFIG
+              value: /etc/incus-fleet/config.yaml
+            - name: INCUS_FLEET_DISABLE_UI
+              value: "true"
+            - name: INCUS_FLEET_HA_ENABLED
+              value: "true"
+            # Stable owner ID for single-replica crash recovery; for multi-replica
+            # deployments without agents, switch to fieldRef metadata.name.
+            - name: INCUS_FLEET_HA_WORKER_ID
+              value: k3s-fleet-center
+            - name: INCUS_FLEET_DATABASE_DRIVER
+              value: postgres
+            - name: INCUS_FLEET_DATABASE_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: incus-fleet-secrets
+                  key: database-dsn
+            - name: INCUS_FLEET_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: incus-fleet-secrets
+                  key: auth-token
+            - name: INCUS_FLEET_BOOTSTRAP_ADMIN_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: incus-fleet-secrets
+                  key: bootstrap-admin-username
+                  optional: true
+            - name: INCUS_FLEET_BOOTSTRAP_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: incus-fleet-secrets
+                  key: bootstrap-admin-password
+                  optional: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          readinessProbe:
+            httpGet:
+              path: /api/v1/healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/v1/healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 1000m
+              memory: 512Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/incus-fleet/config.yaml
+              subPath: config.yaml
+              readOnly: true
+            - name: certs
+              mountPath: /etc/incus-fleet/certs
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: incus-fleet-config
+        - name: certs
+          secret:
+            secretName: incus-fleet-certs
+            defaultMode: 0400
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: incus-fleet-stateless
+  labels:
+    app.kubernetes.io/name: incus-fleet
+    app.kubernetes.io/component: control-plane
+spec:
+  selector:
+    app.kubernetes.io/name: incus-fleet
+    app.kubernetes.io/component: control-plane
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+    - name: agent
+      port: 8444
+      targetPort: agent
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: incus-fleet-web
+  labels:
+    app.kubernetes.io/name: incus-fleet
+    app.kubernetes.io/component: web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: incus-fleet
+      app.kubernetes.io/component: web
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: incus-fleet
+        app.kubernetes.io/component: web
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          image: ghcr.io/x-5/incus-fleet-web:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: API_UPSTREAM
+              value: http://incus-fleet-stateless:8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: incus-fleet-web
+  labels:
+    app.kubernetes.io/name: incus-fleet
+    app.kubernetes.io/component: web
+spec:
+  selector:
+    app.kubernetes.io/name: incus-fleet
+    app.kubernetes.io/component: web
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: incus-fleet
+  labels:
+    app.kubernetes.io/name: incus-fleet
+spec:
+  rules:
+    - host: fleet.example.internal
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: incus-fleet-web
+                port:
+                  name: http

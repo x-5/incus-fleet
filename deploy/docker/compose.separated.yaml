@@ -1,0 +1,55 @@
+# Separated non-root panel + API control-plane deployment.
+#   incus-fleet-server : API-only Go backend (-tags noui, UID 10001)
+#   incus-fleet-web    : Stateless non-root Vue panel (nginx-unprivileged, UID 101)
+services:
+  incus-fleet-server:
+    image: ghcr.io/x-5/incus-fleet-server:latest
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: server
+    user: "10001:10001"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      INCUS_FLEET_CONFIG: /etc/incus-fleet/config.yaml
+      INCUS_FLEET_AUTH_TOKEN: ${INCUS_FLEET_AUTH_TOKEN:?set INCUS_FLEET_AUTH_TOKEN}
+      INCUS_FLEET_BOOTSTRAP_ADMIN_USERNAME: ${INCUS_FLEET_BOOTSTRAP_ADMIN_USERNAME:-}
+      INCUS_FLEET_BOOTSTRAP_ADMIN_PASSWORD: ${INCUS_FLEET_BOOTSTRAP_ADMIN_PASSWORD:-}
+      INCUS_FLEET_UNATTENDED_WORK_DIR: /tmp/unattended
+    volumes:
+      - ./config.yaml:/etc/incus-fleet/config.yaml:ro
+      - ./certs:/etc/incus-fleet/certs:ro
+      - fleet-data:/var/lib/incus-fleet
+    tmpfs:
+      - /tmp:rw,noexec,nosuid
+    restart: unless-stopped
+
+  incus-fleet-web:
+    image: ghcr.io/x-5/incus-fleet-web:latest
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: web
+    user: "101:101"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      incus-fleet-server:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      API_UPSTREAM: http://incus-fleet-server:8080
+    tmpfs:
+      - /tmp:rw,noexec,nosuid
+    restart: unless-stopped
+
+volumes:
+  fleet-data:

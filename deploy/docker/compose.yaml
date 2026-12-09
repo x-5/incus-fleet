@@ -1,0 +1,33 @@
+# Single-container non-root deployment (all-in-one image, UID 10001).
+# Prepare ./config.yaml and ./certs/ before starting.
+services:
+  incus-fleet:
+    image: ghcr.io/x-5/incus-fleet:latest
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: all-in-one
+    user: "10001:10001"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      INCUS_FLEET_CONFIG: /etc/incus-fleet/config.yaml
+      INCUS_FLEET_AUTH_TOKEN: ${INCUS_FLEET_AUTH_TOKEN:?set INCUS_FLEET_AUTH_TOKEN}
+      INCUS_FLEET_BOOTSTRAP_ADMIN_USERNAME: ${INCUS_FLEET_BOOTSTRAP_ADMIN_USERNAME:-}
+      INCUS_FLEET_BOOTSTRAP_ADMIN_PASSWORD: ${INCUS_FLEET_BOOTSTRAP_ADMIN_PASSWORD:-}
+      INCUS_FLEET_UNATTENDED_WORK_DIR: /tmp/unattended
+    volumes:
+      - ./config.yaml:/etc/incus-fleet/config.yaml:ro
+      - ./certs:/etc/incus-fleet/certs:ro
+      - fleet-data:/var/lib/incus-fleet
+    tmpfs:
+      - /tmp:rw,noexec,nosuid
+    restart: unless-stopped
+
+volumes:
+  fleet-data:

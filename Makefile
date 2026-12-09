@@ -21,9 +21,9 @@ GO_PACKAGES := ./cmd/... ./internal/... ./web
 COVERPKG := $(shell $(GO) list ./internal/... 2>/dev/null | grep -v -E '/internal/(testutil|agentpb|prompb)' | paste -sd, -)
 GO_FILES := $(shell find cmd internal web -name '*.go' -not -path '*/node_modules/*')
 
-.PHONY: help deps frontend backend build run test test-go test-web coverage coverage-go coverage-web \
+.PHONY: help deps frontend backend backend-noui build run test test-go test-web coverage coverage-go coverage-web \
 	lint lint-go lint-web fmt fmt-check vet tidy check release clean proto agent-test agent-lint agent-build agent-ebpf \
-	hooks secret-scan secret-scan-all secret-scan-history
+	docker-build docker-build-all hooks secret-scan secret-scan-all secret-scan-history
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -39,6 +39,10 @@ backend: ## Build the Go binaries (requires web/dist)
 	mkdir -p bin
 	$(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/incus-fleet ./cmd/incus-fleet
 	$(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/incus-fleet-helper ./cmd/incus-fleet-helper
+
+backend-noui: ## Build the API-only center binary without embedded UI
+	mkdir -p bin
+	$(GO) build -tags noui -trimpath -ldflags '$(LDFLAGS)' -o bin/incus-fleet-server ./cmd/incus-fleet
 
 build: frontend backend ## Build the frontend and backend
 
@@ -115,6 +119,17 @@ secret-scan-history: ## Scan every reachable commit for private keys
 	./scripts/secret-scan.sh --history
 
 check: fmt-check vet lint test secret-scan-all ## Full local verification
+
+docker-build: ## Build the default non-root all-in-one container image
+	docker build --target all-in-one \
+		--build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --build-arg BUILD_DATE=$(BUILD_DATE) \
+		-t incus-fleet:$(VERSION) .
+
+docker-build-all: ## Build all four non-root container targets (all-in-one, server, web, stateless)
+	docker build --target all-in-one --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --build-arg BUILD_DATE=$(BUILD_DATE) -t incus-fleet:$(VERSION) .
+	docker build --target server --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --build-arg BUILD_DATE=$(BUILD_DATE) -t incus-fleet-server:$(VERSION) .
+	docker build --target web -t incus-fleet-web:$(VERSION) .
+	docker build --target stateless --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --build-arg BUILD_DATE=$(BUILD_DATE) -t incus-fleet-stateless:$(VERSION) .
 
 release: frontend ## Cross-compile Linux binaries into dist/
 	mkdir -p dist
