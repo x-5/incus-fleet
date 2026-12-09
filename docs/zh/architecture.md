@@ -19,20 +19,20 @@ Incus Fleet 是一个近乎无状态的控制平面，位于两个或更多相�
 - 跨站点的 Incus 集群成员关系。
 - 集群之间的复制、互为备份或自动故障转移。
 - 容器在线迁移。容器在复制文件系统期间会被停止。
-- 跨应用实例共享控制平面数据库。每个应用实例都是独立的。
+- 强制控制平面集群化。单节点部署直接运行在本地 SQLite 文件上，无需外部数据库；通过 rqlite 或 PostgreSQL 实现多实例高可用是可选项。
 
 ## 运行时拓扑
 
 ```mermaid
 flowchart LR
     client["浏览器 / API 客户端"]
-    caddy["Caddy<br/>会话粘滞 · TLS"]
+    caddy["Caddy<br/>TLS · 负载均衡"]
     client --> caddy
 
-    subgraph apps["应用层 · 相互独立的实例"]
+    subgraph apps["应用层 · 单实例或高可用实例"]
         direction TB
-        appA["incus-fleet<br/>@ 主机 A<br/>HTTP :8080<br/>SQLite / PostgreSQL"]
-        appB["incus-fleet<br/>@ 主机 B<br/>HTTP :8080<br/>SQLite / PostgreSQL"]
+        appA["incus-fleet<br/>@ 主机 A<br/>HTTP :8080<br/>SQLite / rqlite / PostgreSQL"]
+        appB["incus-fleet<br/>@ 主机 B<br/>HTTP :8080<br/>SQLite / rqlite / PostgreSQL"]
     end
 
     subgraph clusters["Incus 集群"]
@@ -46,7 +46,7 @@ flowchart LR
     apps -->|HTTPS · 客户端证书| clusters
 ```
 
-每个应用实例都会连接到**两个** Incus 集群。应用实例之间互不通信。Caddy 对浏览器做负载均衡，并把每个浏览器固定到同一个应用实例（参见[粘性会话](#粘性会话)）。
+每个应用实例都会连接到所有已配置的 Incus 集群。使用本地 SQLite 时，应用实例之间不共享状态，Caddy 将每个浏览器固定到同一个应用实例（参见[粘性会话](#粘性会话)）。使用共享数据库（`rqlite` 或 `PostgreSQL`）时，会话、用户、Token、资产和任务记录在实例之间共享；启用可选的 Raft 中心 mesh（`mesh.enabled`）后，中心实例还会通过 `control_address` 复制 agent 连接归属并中继 agent 任务。
 
 ## 组件
 
@@ -58,15 +58,22 @@ flowchart LR
 | `internal/bootstrap` | 签名的 Incus bootstrap spec 与签名校验 |
 | `internal/incusbootstrap` | join/init Incus preseed 渲染 |
 | `internal/hostops` | 类型化的主机操作接口与后端选择 |
-| `internal/nodeaccess` | 为集群成员解析本地或 SSH 主机操作器 |
+| `internal/nodeaccess` | 为集群成员解析本地、agent 或 SSH 主机操作器 |
 | `internal/nodejoin` | 通过 SSH 为新成员安装 Incus 并加入集群 |
 | `internal/instances` | 清单、生命周期、镜像、ISO、SPICE、文件、快照以及客户机操作 |
+| `internal/console` | 基于 QMP Unix socket 的图形控制台（帧缓冲截图与键鼠输入） |
 | `internal/assets` | 共享的 SSH 密钥/脚本库，以及按实例批量执行 |
-| `internal/migrations` | 校验迁移请求、持久化任务、执行复制/移动、回滚 |
-| `internal/store` | 迁移、密钥和脚本的 SQLite/PostgreSQL schema |
-| `internal/auth` | 恒定时间的管理员 token 校验与内存会话表 |
-| `internal/httpapi` | REST 路由、认证中间件、错误映射、安全响应头、SPA 回退 |
-| `internal/app` | 依赖装配、HTTP 服务器超时、优雅关闭 |
+| `internal/migrations` | 校验迁移请求、持久化任务、执行复制/移动、回滚与客户机 DHCP 续约 |
+| `internal/agentgw` | 主机 agent 的 mTLS WebSocket 网关、注册、证书生命周期与任务派发 |
+| `internal/telemetry` | 宿主机/cgroup/eBPF 指标的有界内存环形缓冲与 JSON/Prometheus/CSV 导出 |
+| `internal/taskrunner` | 基于租约的后台主机任务 dispatcher，支持续租与 owner fencing |
+| `internal/mesh` | 可选 Raft 中心 mesh，提供 leader 选举与复制的 agent 连接归属 |
+| `internal/plugin` | 插件清单注册表、持久化 wiring 覆写与事件 webhook |
+| `internal/plugininstall` | 支持检查点与回滚的插件一键安装编排器 |
+| `internal/store` | SQLite、rqlite 与 PostgreSQL 持久化及版本化 schema 迁移 |
+| `internal/auth` | 本地 bcrypt 用户、RBAC（`admin`/`operator`/`viewer`）、细粒度 API Token、引导 token 与内存/数据库会话 |
+| `internal/httpapi` | REST 路由、会话/RBAC 与作用域 API Token 中间件、同源插件反代、错误映射、安全响应头、SPA 回退 |
+| `internal/app` | 依赖装配、HTTP/agent 服务器生命周期、后台循环与优雅关闭 |
 | `web` | 内嵌的 Vue 3 SPA |
 
 ## 启动顺序
@@ -74,11 +81,11 @@ flowchart LR
 1. 解析 CLI 参数（`-config`、`-version`、`-check`）。
 2. 加载 YAML，应用 `INCUS_FLEET_*` 环境变量覆盖与默认值，并执行校验。
 3. 确认引用的证书文件存在。
-4. 打开数据库，按需创建 `migrations`、`keystones` 和 `scripts` 的 schema/索引。
-5. 把遗留在非终态的任务标记为失败（`MarkInterrupted`）。上一个进程可能在传输过程中被终止。
-6. 使用各自的固定客户端证书连接每一个已配置的 Incus 端点。
-7. 构建 HTTP handler，提供内嵌的 SPA 与 API。
-8. 收到 `SIGINT`/`SIGTERM` 时，停止接收请求，关闭 HTTP 服务器，并关闭数据库。正在执行的迁移 goroutine 允许完成或超时。
+4. 打开数据库（`sqlite`、`rqlite` 或 `postgres`），按版本执行 schema 迁移。
+5. 把归属于当前实例（或早期无 owner 记录）的非终态迁移任务标记为失败（`MarkInterrupted`），不影响共享数据库上由其他中心实例持有的在途任务。
+6. 使用固定客户端证书连接已配置的 Incus 端点（并恢复运行时注册的集群）；若配置了引导管理员凭据且尚无本地用户，则初始化首个管理员账号；同时恢复已安装插件与已批准的 wiring 覆写。
+7. 构建 HTTP handler，提供内嵌的 SPA 与 API，并按需启动 mTLS agent gateway（`agent.listen`）、Raft 中心 mesh（`mesh.enabled`）、HA 任务 dispatcher（`ha.enabled`）以及定期会话清理循环。
+8. 收到 `SIGINT`/`SIGTERM` 时，停止接收请求，关闭 HTTP 与 agent 服务器，等待在途迁移 goroutine 结束（`migrations.Wait()`），关闭 remote-write spooler、mesh 与集群连接，最后关闭数据库。
 
 ## 集群连接
 
@@ -106,7 +113,7 @@ flowchart LR
 - **客户机操作**：运行脚本、设置密码或注入 SSH 密钥。负载通过 stdin 传输，绝不作为进程参数。
 - **镜像**：导入本地 tar 包，通过直接的 Incus 传输分发到另一个集群，刷新缓存的镜像，以及删除镜像。
 - **ISO 安装镜像**：将 ISO 文件作为自定义卷上传，用它启动空白虚拟机，以及删除该卷。
-- **控制台**：exec 与串行终端、Incus VGA 控制台，以及按通道划分的 SPICE websocket 桥接。SPICE 在集群成员上使用无认证的 TCP 监听，因此必须对该端口范围设置防火墙。
+- **控制台**：exec 与串行终端、基于 QMP Unix socket 的 Web 图形控制台（经宿主机运维通道采集帧缓冲截图并注入键鼠输入，不暴露网络监听）、Incus VGA 控制台，以及按通道划分的 SPICE websocket 桥接。受管的 SPICE 监听仅绑定回环地址（`127.0.0.1`），不再监听集群业务网卡，避免无认证网络暴露。
 
 ## 资源监控
 
@@ -125,8 +132,10 @@ kfunc 的内核保留 ring-buffer `/proc` 回退。cgroup id
 
 启用外部指标后，中心还会通过有界重试队列把标准化后的 series 转发到 Prometheus 或
 VictoriaMetrics remote write 端点，并代理 PromQL range 查询供 UI 使用。
-`GET /api/v1/sd/agents` 使用独立 token 提供 HTTP 服务发现；本版本中 Prometheus 抓取的是中心为
-每个在线 agent 提供的代理端点。agent 直连监听在后续阶段。
+`GET /api/v1/sd/agents` 使用独立 token 提供 HTTP 服务发现：默认 `proxy` 模式下 Prometheus 抓取
+中心为每个在线 agent 提供的代理端点（`/api/v1/agents/{id}/metrics/prometheus`）；在 `direct`
+模式（`metrics.http_sd.mode: direct`）下，agent 通过 `--metrics-listen` 运行带 Bearer 认证的
+`/metrics` 监听并在 facts 中上报 `metrics_address`，供 Prometheus 直接抓取。
 
 ## 主机操作
 
@@ -141,10 +150,13 @@ Linux 上 helper 通过原生 netlink 应用链路状态、静态地址和 fleet
 
 每个变更都会持久化为 `host_task`（含状态事件）和一条 `host_audit`，记录 actor、来源 IP、
 backend、action、plan hash、result 和时间戳。`unknown` 表示执行器失联，但操作可能已经完成，
-不会被当作失败。Wi-Fi 密码、SSH/sudo 密码、Incus join token 和私钥永远不会存储。当前实现
-同步执行并记录任务；agent 阶段会加入 queued、dispatched 和带 lease 的任务。
+不会被当作失败。Wi-Fi 密码、SSH/sudo 密码、Incus join token 和私钥永远不会存储。交互式 HTTP
+主机变更同步执行并记录不带租约的 `host_task`（`lease_owner = ''`、`lease_until = 0`）；持久化
+异步任务（`POST /api/v1/tasks`、入队的 agent 操作与插件安装）则使用 `queued`、`dispatched` 与
+带租约的 `running` 状态，由后台 dispatcher 执行。
 
-`GET /api/v1/tasks`、`GET /api/v1/tasks/{id}` 和 `GET /api/v1/audit` 用于查询这些记录。
+`GET /api/v1/tasks`、`POST /api/v1/tasks`、`GET /api/v1/tasks/{id}` 和 `GET /api/v1/audit`
+提供任务队列与审计记录查询。
 
 ## 主机 agent
 
@@ -160,21 +172,26 @@ agent 发送 Hello、Facts 和 Heartbeat；中心发送任务和心跳确认。a
 systemd-networkd、netplan、wicked 或 NetworkManager）持久化地址。Incus 准备是签名的声明式
 spec：中心构建 join 或 init preseed，并用 agent CA 私钥签名；helper 验证签名，按需通过发行版
 包管理器安装，执行 `incus admin init --preseed`，等待本地 API，并把幂等步骤记录在
-`/var/lib/incus-fleet-helper`。指标和 eBPF 仍在后续阶段。
+`/var/lib/incus-fleet-helper`。agent 同时负责宿主机与 cgroup v2 遥测采集（含可选 eBPF 探针）
+以及可选的直连 `/metrics` 监听，详见[资源监控](#资源监控)。
 
 ## 中心 mesh
 
 可选 Raft mesh 为 center 提供 leader 选举、fencing term 和复制的 agent 连接归属。任意 center 都可以
 领取持久任务，并通过运维配置的 `control_address` 中继给持有 agent WebSocket 的 center。浏览器会话
-保存在共享 PostgreSQL 中，leader 切换不会让用户登出。使用 3 个投票节点（支持 2 个 center 加 1 个
-witness）；失去 quorum 会停止写入，需要按文档执行强制单机恢复，并让其他节点以 learner 身份重新加入。
-集群连接也支持有序的 `endpoints` 列表和后台故障切换。
+保存在共享数据库（`rqlite` 或 `PostgreSQL`）中，leader 切换不会让用户登出。使用 3 个投票节点（支持
+2 个 center 加 1 个 witness）；失去 quorum 会停止写入，需要按文档执行强制单机恢复，并让其他节点以
+learner 身份重新加入。集群连接也支持有序的 `endpoints` 列表和后台故障切换。
 
 ## 高可用与生命周期
 
-主机任务带有 `lease_owner`/`lease_until`，可由 worker 通过 PostgreSQL 的
-`FOR UPDATE SKIP LOCKED` 或 SQLite 事务领取。这是多中心实例协调的基础原语；当前同步 HTTP 路径
-还没有后台 dispatcher。
+持久化主机任务带有 `lease_owner`/`lease_until`，通过单条条件 `UPDATE ... WHERE id = (SELECT ...)`
+语句原子领取，从而在 SQLite、rqlite（不支持跨语句 SQL 事务）和 PostgreSQL 上保持一致语义。后台
+dispatcher（`ha.enabled`，运行 `taskrunner.Runner`，注册处理 `agent.network`、`agent.bootstrap`、
+`agent.snapshot` 和 `plugin.install`）领取 `queued`/`dispatched` 任务以及已过期的带租约 `running`
+任务（仅回收 `lease_until > 0` 且已过期任务并递增 `attempt`，绝不误抢无租约的同步 HTTP 任务）。
+任务运行期间，worker 在后台续租，续租失败或失去租约时立即中止执行，并在状态切换与终态写回时按
+`lease_owner` 做 fencing 校验，防止已失权的旧 worker 覆写新 owner 的状态。
 
 中心可以通过 `agent.install` 提供自包含 Linux 安装器：下载 agent 和 helper、校验 SHA-256、写入
 CA/sudoers/systemd 资源、用一次性 token 注册并启动服务。这样 agent-first Add node 流程可以在全新
@@ -185,12 +202,13 @@ agent 证书由中心 CA 签发。管理员可以为 agent 现有公钥签发替
 升级使用 detached Ed25519 签名、`.prev` 备份、`--version` 健康检查，失败时恢复旧二进制，并可
 自动重启 systemd 服务。审计记录可导出为 JSONL 或 CSV。
 
-后台 dispatcher（`ha.enabled`）用数据库 lease 领取 queued `agent.network` 任务，任务运行期间
-续租，并记录成功/失败。这样多个中心实例共享一个 PostgreSQL 时不会重复执行同一任务。
-
 ## 共享资产与批量操作
 
 资产库把 SSH 公钥和脚本存放在控制平面数据库中。密钥按内容去重。批量操作复用与单实例维护操作相同的 `instances.RunOps` 路径，因此密钥注入、脚本执行和电源操作在单个或多个实例上表现一致。目标按顺序独立执行；一个失败不会中止其余目标。
+
+## 插件系统
+
+外部服务通过清单规范（`internal/plugin`）与支持检查点和回滚的安装编排器（`internal/plugininstall`）接入，并以受管 Incus 实例的方式部署。经批准的 wiring 覆写（如指标 remote-write/查询后端、日志查询后端、通知接收端等）会持久化到控制平面数据库并在重启后自动恢复。插件 UI 通过 `/plugin-ui/` 同源反向代理提供，服务端强制校验声明的访问角色并执行路径段边界匹配；插件使用细粒度作用域 API Token 访问 Fleet API，并接收签名事件 Webhook。完整规范见 [plugins.md](plugins.md)。
 
 ## 迁移流程
 
@@ -207,7 +225,7 @@ agent 证书由中心 CA 签发。管理员可以为 agent 现有公钥签发替
 - 在线模式要求虚拟机正在运行且 `migration.stateful=true`；
 - 源根磁盘所在的存储池必须存在于目标集群。
 
-按实例的锁（`source/instance`）可防止同一实例被同时发起两次迁移。
+进程内的按实例锁（`source/instance`）配合数据库查询（`FindActiveMigration`），可在共享数据库的多个中心实例之间防止对同一实例并发发起迁移。
 
 ### 执行（异步，默认超时 6 小时）
 
@@ -216,9 +234,7 @@ agent 证书由中心 CA 签发。管理员可以为 agent 现有公钥签发替
 3. `transferring` —— 目标使用源的完整 Incus 客户端以 `pull` 模式调用 `CopyInstance`，然后等待远程操作完成。在线虚拟机在运行状态下传输内存与状态。
 4. `verifying` —— 在线迁移会在启动目标之前停止源。
 5. `starting` —— 当迁移为在线迁移，或源原本在运行且 `auto_start` 为 true 时，启动目标。
-
-在线迁移会保留客户机的网络状态。如果源与目标集群使用不同子网，客户机可能继续保留源端的 DHCP 租约，在续约之前不可达（例如 `dhclient -r <if>` 之后再执行 `dhclient <if>`，或 `networkctl reconfigure <if>`）。控制平面不在客户机内执行命令；请使用相同子网，或在迁移后安排客户机续约 DHCP。
-6. 对于 `move`，删除源实例（`verifying` / "removing source"）。对于 `copy`，若源原本已停止，则重新启动它。
+6. 对于 `move`，删除源实例（`verifying` / "removing source"），随后尽力在客户机内执行 DHCP 租约续约（`NetworkFixer`，支持 `dhclient`、`udhcpc`、`systemd-networkd` 和 `NetworkManager`），让跨子网移动的客户机立即获取目标子网地址；若客户机使用静态地址或缺少受支持的 DHCP 工具，则仅记录日志而不令迁移失败。对于 `copy`，若源原本已停止，则重新启动它。
 7. `done` —— 进度为 "complete"。
 
 ```mermaid
@@ -237,57 +253,63 @@ stateDiagram-v2
     transferring --> failed
     verifying --> failed
     starting --> failed
+    preflight --> canceled
+    stopping --> canceled
+    transferring --> canceled
+    verifying --> canceled
+    starting --> canceled
     failed --> [*]
+    canceled --> [*]
     done --> [*]
 ```
 
-`stopping` 与 `starting` 是条件阶段；`progress` 保存人类可读的阶段名，成功 `move` 后的源删除也包含在内。
+`stopping` 与 `starting` 是条件阶段；`progress` 保存人类可读的阶段名，成功 `move` 后的源删除与客户机网络恢复也包含在内。
 
 ### 回滚规则
 
-- 若源原本已停止且复制失败，则重新启动源。
+- 若源原本已停止且复制失败（或在复制完成前被取消），则重新启动源。
 - 若 `move` 在复制完成之后、删除源之前失败，则不会重启源（目标端副本已存在；保留哪一份由运维人员决定）。
 - 若复制成功但删除源失败，迁移会被标记为失败，但两份副本都会保留；源不会被重启。
-- 进程崩溃会使任务停留在非终态；下次启动时会将其标记为失败。系统不会尝试自动清理。
+- 进程崩溃会使任务停留在非终态；该所属实例下次启动时会把归属于自己的中断任务标记为失败（`MarkInterrupted` 按 `owner` 过滤）。系统不会尝试自动清理。
+- 终态（`done`、`failed`、`canceled`）在存储层具有单调性保护（`UpdateMigration` 拒绝覆写已终态记录），避免迟到的异步进度回调复活已结束的任务。
 
 ### 状态值
 
-`pending`、`preflight`、`stopping`、`transferring`、`starting`、`verifying`、`done`、`failed`。进度文本是一个简短的阶段标签；当 Incus 提供时还会附带传输元数据。
+`pending`、`preflight`、`stopping`、`transferring`、`starting`、`verifying`、`done`、`failed`、`canceled`。进度文本是一个简短的阶段标签；当 Incus 提供时还会附带传输元数据。
 
 ## 持久化
 
-迁移任务、共享 SSH 密钥和共享脚本会被持久化。会话、集群摘要和实例清单保存在内存中。
+三种数据库驱动共用同一套 `SQLStore` API（`internal/store`）和版本化 `schema_migrations`：`sqlite`（默认）、`rqlite`（基于 HTTP/Raft 的分布式 SQLite）与 `postgres`（`pgx`）。
 
-```
-migrations(
-  id, source_cluster, target_cluster, instance, instance_type,
-  mode, live, status, progress, error, created_at, updated_at
-)
+持久化表包括：
 
-keystones(id, name, public_key, comment, created_at)
+- **运维与资产**：`migrations`（含 `owner`）、`keystones`、`scripts`、`answer_profiles`、`registered_clusters`、`cluster_display_names`、`overlay_networks`。
+- **认证与会话**：`users`、`sessions`（用于 `rqlite`/`postgres` 或启用 mesh 时）、`api_tokens`。
+- **主机 agent 与任务**：`agents`、`enrollment_tokens`、`agent_certs`、`host_tasks`、`host_task_events`、`host_audit`。
+- **插件**：`installed_plugins`、`plugin_wiring`、`plugin_config`、`plugin_events`、`plugin_health`。
 
-scripts(id, name, description, body, created_at, updated_at)
-```
+集群摘要、实例清单和 1 小时遥测环形缓冲保存在内存中；浏览器会话仅在单节点 SQLite 部署中保存在内存中。
 
 - SQLite 使用 WAL 和单连接，使内存测试数据库保持一致。
+- rqlite 通过 HTTP 执行 SQLite SQL，不支持跨语句 SQL 事务；原子任务领取使用单条条件语句。
 - PostgreSQL 使用 `pgx`，并把 `?` 占位符重绑为 `$n`。
 - 时间戳以 Unix 纳秒存储。
 - 相同的公钥使用由内容派生的 id，因此重复存储同一个密钥是空操作。
 
-迁移历史属于运维数据，而不是集群状态的权威来源。丢失它不会丢失实例。密钥与脚本库属于用户内容，应纳入数据库备份。
+迁移历史属于运维数据，而不是集群状态的权威来源。丢失它不会丢失实例。本地账号、API Token、运行时注册集群、插件状态以及密钥/脚本/应答模板库应纳入数据库备份。
 
 ## 认证与会话
 
-- 服务器只有一个共享的管理员 token（`server.auth_token` 或 `INCUS_FLEET_AUTH_TOKEN`）。
-- `POST /auth/login` 以恒定时间比较 token，并创建一个随机的 32 字节会话 ID，保存在内存中，TTL 为 12 小时。
-- 浏览器会收到名为 `incus_fleet_session` 的 cookie，属性为 `HttpOnly`、`SameSite=Lax`，路径 `/`。当请求使用 TLS 或带有 `X-Forwarded-Proto: https` 时，该 cookie 会标记为 `Secure`，因此可以识别 Caddy 终止 TLS 的情况，同时纯 HTTP 的内网测试仍然可用。
-- 受保护的 API 路由接受该 cookie 或 `Authorization: Bearer <admin token>`。
-- 登出会删除会话并使 cookie 过期。
-- 会话 ID 不会被持久化，也不会在应用实例之间共享。
+- **本地账号与 RBAC**：本地用户持久化在 `users` 表中，密码使用 bcrypt 哈希（至少 8 位），支持 `admin`、`operator`、`viewer` 三种角色。登录实施按 IP 限流、连续失败临时锁定（默认 5 次失败锁定 15 分钟），并对不存在的用户名执行虚拟哈希校验以避免时间侧信道泄漏。
+- **引导初始化**：全新部署可通过 `INCUS_FLEET_BOOTSTRAP_ADMIN_USERNAME` 与 `INCUS_FLEET_BOOTSTRAP_ADMIN_PASSWORD` 在启动时自动创建首个本地管理员，或使用可选的共享引导 token（`server.auth_token` / `INCUS_FLEET_AUTH_TOKEN`，恒定时间比对）登录。一旦存在任意本地账号，共享引导 token 会自动失效。
+- **浏览器会话**：`POST /api/v1/auth/login` 创建随机的 32 字节会话 ID（TTL 为 12 小时）并下发 `incus_fleet_session` Cookie（`HttpOnly`、`SameSite=Lax`，路径 `/`）。当请求使用 TLS 或来自回环/私有网段反向代理的 `X-Forwarded-Proto: https` 时标记为 `Secure`，既能识别 Caddy 终止 TLS，也不影响纯 HTTP 内网测试。登出会删除会话并令 Cookie 过期；`GET /api/v1/auth/sessions` 可查看当前活跃会话，管理员可通过 `POST /api/v1/users/{id}/sessions/revoke` 吊销指定用户的全部会话。
+- **会话存储**：单节点 SQLite 将会话保存在进程内存中；共享数据库（`rqlite` 或 `PostgreSQL`）与 mesh 部署将会话持久化在 `sessions` 表中，并每 10 分钟清理一次过期会话。
+- **细粒度作用域 API Token**：自动化客户端和已安装插件通过 `Authorization: Bearer <token>` 使用作用域 API Token（`internal/auth/tokens.go`，落盘仅存 SHA-256 哈希，明文仅在创建时返回一次）。Token 携带细粒度资源作用域（如 `read:clusters`、`write:instances`、`read:metrics`、`manage:plugins`，其中 `write:<resource>` 隐含 `read:<resource>`），并在核心 API 路由上强制校验。非管理员账号仅可查看、签发与吊销归属自己的 Token，且不能签发超出自身权限的作用域。
+- **插件 UI 反向代理**：`/plugin-ui/` 路由在服务端同时校验 `read:plugins` 与插件声明的最低访问角色（`viewer`/`operator`/`admin`），并执行路径段边界匹配。
 
 ### 粘性会话
 
-由于会话只存在于单个进程内，Caddy 必须把浏览器固定到一个上游。示例 Caddyfile 使用 `lb_policy cookie`，而不是轮询。使用 bearer token 的 API 客户端不需要粘性。如果某个应用实例重启或不可用，其会话会丢失，用户需要重新登录。
+仅单节点 SQLite 部署把会话保存在单进程内存中，需要 Caddy 使用粘性会话（`lb_policy cookie`）。当多个中心实例共享 `rqlite` 或 `PostgreSQL`（或启用中心 mesh）时，浏览器会话存于共享数据库，任意实例都能响应浏览器请求，故障切换不会导致用户登出。使用 Bearer API Token 的 API 客户端从不需要粘性。
 
 ## 前端
 
@@ -301,14 +323,14 @@ scripts(id, name, description, body, created_at, updated_at)
 
 ## 安全响应头
 
-HTTP handler 设置 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: same-origin` 以及严格的 CSP。JSON 错误响应绝不包含堆栈信息。对于 5xx 响应，底层错误文本会返回给调用方，同时完整错误与请求上下文也会记录在服务端日志中。
+HTTP handler 设置 `X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`（允许同源插件 UI iframe 嵌入，同时禁止跨源嵌入）、`Referrer-Policy: same-origin`、`Strict-Transport-Security: max-age=31536000; includeSubDomains` 以及带 `frame-ancestors 'self'` 的严格 CSP。JSON 错误响应绝不包含堆栈信息。对于 5xx 响应，底层错误文本会返回给调用方，同时完整错误与请求上下文也会记录在服务端日志中。
 
 ## 扩展与横向扩容
 
-- 要新增集群，添加一条包含端点与证书的配置项，在该集群上信任该证书，然后重启或重新连接。无需让应用加入集群成员。
-- 要向 Incus 集群新增节点，使用常规的 Incus 集群加入流程；本应用无需改动。
-- 要新增应用实例，在另一台主机上部署相同的二进制/配置形态，并将其加入 Caddy 上游池。它不会与现有实例共享任何状态；这是有意为之。
-- 集中的迁移锁是按进程的。两个应用实例可能同时对同一实例发起迁移。Incus 自身会拒绝冲突的操作，目标存在性检查也能限制损害，但系统不提供多实例协调。
+- 要新增集群，添加包含端点与证书的配置项（或通过 UI/API 在运行时注册），在该集群上信任证书并按需重连即可，无需建立跨站点的 Incus 集群成员关系。
+- 要向 Incus 集群新增节点，使用常规 Incus 集群加入流程（或 agent-first 新增节点流程），控制平面无需改动。
+- 要新增应用实例，在另一台主机上部署相同的二进制/配置形态并将其加入 Caddy 上游池。使用 SQLite 时各实例保持独立；将多个实例指向共享的 `rqlite` 集群或 `PostgreSQL` 数据库即可共享用户、会话、API Token、资产、插件状态、主机任务租约与迁移记录（还可启用可选 Raft mesh 以复制 agent 归属并中继任务）。
+- 迁移去重由进程内锁（`source/instance`）加数据库 `FindActiveMigration` 共同完成，可在共享数据库的多个中心之间阻止重复迁移（Incus 自身也会拒绝冲突操作）。迁移任务仍在提交它的中心进程内执行，崩溃后不会自动续传；重启时 `MarkInterrupted` 仅将归属于该实例的任务标为失败。
 
 ## 可观测性
 

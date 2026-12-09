@@ -60,7 +60,7 @@ incus image copy quay:victoriametrics/victoria-logs:latest local: --alias vmlogs
    （节点选“自动”）。
 
    如需让 Incus 网桥之外的设备共用该服务，勾选「在局域网共用」，选择宿主地址
-   （会预填集群端点的 192.168.6x 地址）和端口。Fleet 会在该宿主上添加代理设备，安装
+   （会预填集群端点的宿主局域网地址）和端口。Fleet 会在该宿主上添加代理设备，安装
    完成后插件概览页会显示 `http://<地址>:<端口>`。
 
 3. 安装完成后在「已安装」页看到状态，侧边栏出现对应菜单。点击菜单仍在 Fleet 内，

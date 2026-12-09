@@ -28,13 +28,18 @@ from the language switcher.*
 - Automatic source restart when a migration fails or is interrupted
 - Image import, one-click distribution to other clusters, and cached-image refresh
 - ISO installer upload and blank-VM launch for manual OS installation
-- Browser-based exec terminals, serial consoles, and SPICE remote desktops
+- Browser-based exec terminals, serial consoles, QMP-backed web graphical consoles, and SPICE
+  remote desktops
 - Guest file management, device mounting, snapshots, clone, rebuild, and password/key injection
 - Shared SSH key and script library with batch execution across clusters
-- SQLite by default; PostgreSQL selectable at initialization
+- SQLite by default; rqlite and PostgreSQL selectable for multi-instance deployments
 - Single Go binary with the Vue UI embedded
-- Admin-token login with HttpOnly sessions; bearer tokens for automation
+- Local user management (bcrypt), RBAC (`admin`/`operator`/`viewer`), scoped API tokens, and
+  HttpOnly session management (in memory on single-node SQLite; database-backed on rqlite,
+  PostgreSQL, or mesh deployments)
 - Cluster connections pinned to per-deployment client certificates
+- Plugin system with a manifest-based catalog, one-click Incus instance deployment, durable wiring
+  overrides, same-origin reverse proxy, scoped API tokens, and event webhooks
 - Optional Rust host agent (alpha): one-time enrollment, mTLS WebSocket, facts/heartbeats, and
   allowlisted host network changes and signed Incus bootstrap through a short-lived privileged
   helper
@@ -45,8 +50,10 @@ from the language switcher.*
   one-command installer, an HA task dispatcher with an optional Raft center mesh, automatic
   certificate renewal, and direct agent metrics scraping
 
-> Live migration preserves guest network state. When clusters use different subnets,
-> renew DHCP inside the guest after the move (or use matching subnets).
+> Live migration preserves guest network state. After a cross-cluster move, Incus Fleet attempts
+> best-effort DHCP renewal inside the guest; if clusters use different subnets and the guest has
+> no supported DHCP client (or uses a static address), update guest networking after the move or
+> use matching subnets.
 
 ## Architecture at a glance
 
@@ -82,7 +89,7 @@ semantics.
 - Rust 1.99 or newer (optional host agent)
 - Two or more Incus clusters reachable over HTTPS
 - A client certificate trusted by each cluster
-- SQLite (default) or PostgreSQL
+- SQLite (default), rqlite, or PostgreSQL
 
 ## Quick start
 
@@ -103,7 +110,9 @@ INCUS_FLEET_AUTH_TOKEN="$(openssl rand -hex 32)" ./bin/incus-fleet -config confi
 INCUS_FLEET_AUTH_TOKEN="..." ./bin/incus-fleet -config config.local.yaml
 ```
 
-Open `http://127.0.0.1:8080` and sign in with the admin token.
+Open `http://127.0.0.1:8080` and sign in with the bootstrap token to create your first local admin
+account (or set `INCUS_FLEET_BOOTSTRAP_ADMIN_USERNAME` and `INCUS_FLEET_BOOTSTRAP_ADMIN_PASSWORD`
+to seed it at startup). The bootstrap token retires automatically once any local account exists.
 
 The config reference and full deployment steps are in [docs/en/deployment.md](docs/en/deployment.md).
 The HTTP API is documented in [docs/en/api.md](docs/en/api.md). End-user workflows are covered in the
@@ -168,12 +177,15 @@ cmd/incus-fleet-helper  short-lived privileged host helper
 api/                    protobuf definitions (host agent, Prometheus remote write)
 internal/app            service wiring and HTTP lifecycle
 internal/assets         shared SSH key/script library and batch operations
-internal/auth           admin token, bcrypt users, API tokens, and sessions
+internal/auth           bootstrap token, bcrypt users, RBAC, scoped API tokens, and sessions
 internal/clusters       Incus connection manager and summaries
 internal/config         YAML config loading and validation
-internal/httpapi        REST API and embedded SPA handler
+internal/console        QMP Unix-socket graphical console
+internal/httpapi        REST API, plugin proxy, and embedded SPA handler
 internal/instances      instance inventory, operations, images, ISO, SPICE
 internal/migrations     migration orchestration and rollback
+internal/plugin         plugin manifest registry, wiring, and event webhooks
+internal/plugininstall  one-click plugin install orchestrator
 internal/store          SQLite/rqlite/PostgreSQL persistence
 internal/testutil       test doubles for the Incus API
 agent/                  optional Rust host agent and eBPF probes
@@ -189,12 +201,18 @@ web/                    Vue 3 + TypeScript + Vite + Element Plus UI
 
 ## Security
 
-- Treat the admin token, client private keys, and database credentials as secrets.
+- Treat the bootstrap token, user passwords, API tokens, client private keys, and database
+  credentials as secrets.
 - The example configuration files contain placeholders only.
 - Cluster endpoints must use HTTPS and pinned client certificates; trust tokens are not used.
-- The UI stores no token in browser storage. Login exchanges the token for an HttpOnly cookie.
-- SPICE listens on cluster member interfaces without ticket authentication. Restrict the
-  allocated port range (5910-5989) with a firewall.
+- The UI stores no credentials in browser storage. Sign-in exchanges local account credentials
+  (or the initial bootstrap token, which retires once a local account exists) for an HttpOnly
+  session cookie; automation and plugins authenticate with scoped Bearer API tokens (SHA-256
+  hashed at rest).
+- Web graphical consoles use a per-VM QMP Unix socket (over the host operator path) or the Incus
+  VGA console, exposing no network listener. Managed SPICE listeners bind only to loopback
+  (`127.0.0.1`) rather than cluster network interfaces and are accessed through authenticated
+  WebSocket endpoints.
 - Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## Contributing

@@ -21,17 +21,18 @@ resource monitoring, and single-click cross-cluster migration behind one UI and 
 - Incus cluster membership across sites.
 - Replication, mutual backup, or automatic failover between clusters.
 - Container live migration. Containers are stopped while their filesystem is copied.
-- A shared control-plane database across app instances. Each app instance is independent.
+- Mandatory control-plane clustering. Single-node deployments run on a local SQLite file with no
+  external database; multi-instance HA via rqlite or PostgreSQL is optional.
 
 ## Runtime topology
 
 ```mermaid
 flowchart LR
     client["Browser / API client"]
-    caddy["Caddy<br/>sticky sessions · TLS"]
+    caddy["Caddy<br/>TLS · load balancer"]
     client --> caddy
 
-    subgraph apps["App tier · independent instances"]
+    subgraph apps["App tier · single or HA instances"]
         direction TB
         appA["incus-fleet<br/>@ host A<br/>HTTP :8080<br/>SQLite / rqlite / PostgreSQL"]
         appB["incus-fleet<br/>@ host B<br/>HTTP :8080<br/>SQLite / rqlite / PostgreSQL"]
@@ -48,9 +49,12 @@ flowchart LR
     apps -->|HTTPS · client cert| clusters
 ```
 
-Each app instance connects to **both** Incus clusters. The app instances do not talk to each
-other. Caddy load-balances browsers and pins each browser to one app instance (see
-[Sticky sessions](#sticky-sessions)).
+Each app instance connects to every configured Incus cluster. With local SQLite, app instances
+share no state and Caddy pins each browser to one instance (see
+[Sticky sessions](#sticky-sessions)). With a shared database (`rqlite` or `PostgreSQL`), sessions,
+users, tokens, assets, and task records are shared across instances; when the optional Raft center
+mesh (`mesh.enabled`) is enabled, center instances also replicate agent-connection ownership and
+relay agent tasks over `control_address`.
 
 ## Components
 
@@ -62,15 +66,22 @@ other. Caddy load-balances browsers and pins each browser to one app instance (s
 | `internal/bootstrap` | Signed Incus bootstrap spec and signature verification |
 | `internal/incusbootstrap` | Join/init Incus preseed rendering |
 | `internal/hostops` | Typed host operation interface and backend selection |
-| `internal/nodeaccess` | Resolves the local or SSH host operator for a cluster member |
+| `internal/nodeaccess` | Resolves the local, agent, or SSH host operator for a cluster member |
 | `internal/nodejoin` | SSH-based Incus installation and cluster join for new members |
 | `internal/instances` | Inventory, lifecycle, images, ISO, SPICE, files, snapshots, and guest operations |
+| `internal/console` | QMP Unix-socket graphical console (framebuffer screenshots and keyboard/pointer input) |
 | `internal/assets` | Shared SSH key/script library and per-instance batch execution |
-| `internal/migrations` | Validates migration requests, persists tasks, runs copy/move, rollback |
-| `internal/store` | SQLite/PostgreSQL schema for migrations, keys, and scripts |
-| `internal/auth` | Constant-time admin token check; sessions in memory for a single SQLite node, in the database for rqlite/PostgreSQL |
-| `internal/httpapi` | REST routes, auth middleware, error mapping, security headers, SPA fallback |
-| `internal/app` | Dependency wiring, HTTP server timeouts, graceful shutdown |
+| `internal/migrations` | Validates migration requests, persists tasks, runs copy/move, rollback, guest DHCP renewal |
+| `internal/agentgw` | mTLS WebSocket gateway for host agents, enrollment, certificate lifecycle, task dispatch |
+| `internal/telemetry` | Bounded in-memory ring buffer for host/cgroup/eBPF metrics and JSON/Prometheus/CSV export |
+| `internal/taskrunner` | Leased background host task dispatcher with lease renewal and owner fencing |
+| `internal/mesh` | Optional Raft center mesh for leader election and replicated agent ownership |
+| `internal/plugin` | Plugin manifest registry, durable wiring overrides, and event webhooks |
+| `internal/plugininstall` | Checkpointed one-click plugin install orchestrator |
+| `internal/store` | SQLite, rqlite, and PostgreSQL persistence with versioned schema migrations |
+| `internal/auth` | Local bcrypt users, RBAC (`admin`/`operator`/`viewer`), scoped API tokens, bootstrap token, and memory/database sessions |
+| `internal/httpapi` | REST routes, session/RBAC and scoped API token middleware, same-origin plugin proxy, error mapping, security headers, SPA fallback |
+| `internal/app` | Dependency wiring, HTTP/agent server lifecycle, background loops, graceful shutdown |
 | `web` | Embedded Vue 3 SPA |
 
 ## Startup sequence
@@ -78,14 +89,18 @@ other. Caddy load-balances browsers and pins each browser to one app instance (s
 1. Parse CLI flags (`-config`, `-version`, `-check`).
 2. Load YAML, apply `INCUS_FLEET_*` environment overrides and defaults, validate.
 3. Verify referenced certificate files exist.
-4. Open the database and create the `migrations`, `keystones`, and `scripts` schemas/indexes
-   if needed.
-5. Mark any tasks left in a non-final state as failed (`MarkInterrupted`). A previous process
-   may have been killed during a transfer.
-6. Dial every configured Incus endpoint with its pinned client certificate.
-7. Build the HTTP handler and serve the embedded SPA and API.
-8. On `SIGINT`/`SIGTERM`, stop accepting requests, shut down the HTTP server, and close the
-   database. In-flight migration goroutines are allowed to finish or time out.
+4. Open the database (`sqlite`, `rqlite`, or `postgres`) and apply versioned schema migrations.
+5. Mark non-final migrations owned by this instance (or legacy unowned rows) as failed
+   (`MarkInterrupted`). Tasks owned by other center instances sharing the database are left alone.
+6. Dial configured Incus endpoints (and restore clusters registered at runtime) with pinned client
+   certificates, seed the initial local admin if bootstrap credentials were supplied and no users
+   exist, and restore installed plugins and approved wiring overrides.
+7. Build the HTTP handler and serve the embedded SPA and API, along with the optional mTLS agent
+   gateway (`agent.listen`), Raft center mesh (`mesh.enabled`), HA task dispatcher (`ha.enabled`),
+   and periodic session cleanup loop.
+8. On `SIGINT`/`SIGTERM`, stop accepting requests, shut down the HTTP and agent servers, wait for
+   in-flight migration goroutines (`migrations.Wait()`), close the remote-write spooler, mesh, and
+   cluster connections, and close the database.
 
 ## Cluster connections
 
@@ -128,9 +143,11 @@ All lifecycle work is synchronous from the HTTP caller's perspective and bounded
   transfer, refresh a cached image, and delete images.
 - **ISO installers**: upload ISO files as custom volumes, launch a blank VM from one, and
   delete the volume.
-- **Consoles**: exec and serial terminals, the Incus VGA console, and a per-channel SPICE
-  websocket bridge. SPICE uses unauthenticated TCP listeners on cluster members, so the port
-  range must be firewalled.
+- **Consoles**: exec and serial terminals, a QMP Unix-socket graphical console (framebuffer
+  screenshots and keyboard/pointer input driven over the host operator path, with no network
+  listener), the Incus VGA console, and a per-channel SPICE websocket bridge. Managed SPICE
+  listeners bind only to loopback (`127.0.0.1`) rather than cluster network interfaces, preventing
+  unauthenticated network exposure.
 
 ## Resource monitoring
 
@@ -157,9 +174,11 @@ capabilities are missing it logs the reason and falls back to procfs/cgroup.
 
 When external metrics are enabled, the center also forwards normalized series to a Prometheus or
 VictoriaMetrics remote-write endpoint through a bounded retry queue, and proxies PromQL range
-queries for the UI. `GET /api/v1/sd/agents` provides HTTP service discovery using a separate token;
-in this release Prometheus scrapes a center-proxied endpoint for each online agent. Direct agent
-listeners are a later phase.
+queries for the UI. `GET /api/v1/sd/agents` provides HTTP service discovery using a separate token:
+in the default `proxy` mode Prometheus scrapes a center-proxied endpoint
+(`/api/v1/agents/{id}/metrics/prometheus`) for each online agent; in `direct` mode
+(`metrics.http_sd.mode: direct`), agents run a bearer-authenticated `/metrics` listener
+(`--metrics-listen`) and advertise `metrics_address` in their facts for direct Prometheus scraping.
 
 ## Host operations
 
@@ -177,11 +196,14 @@ page uses the agent automatically and falls back to SSH only when configured.
 Every mutation is persisted as a `host_task` with state transitions and a `host_audit` entry
 containing actor, source IP, backend, action, plan hash, result, and timestamps. `unknown` means
 the executor disconnected while the operation may have completed; it is not treated as a failure.
-Wi-Fi passwords, SSH/sudo passwords, Incus join tokens, and private keys are never stored. The
-current implementation executes synchronously and records the task; the agent phase adds queued,
-dispatched, and leased tasks.
+Wi-Fi passwords, SSH/sudo passwords, Incus join tokens, and private keys are never stored.
+Interactive HTTP host mutations execute synchronously while recording an unleased `host_task`
+(`lease_owner = ''`, `lease_until = 0`), whereas durable async tasks (`POST /api/v1/tasks`, queued
+agent operations, and plugin installs) use `queued`, `dispatched`, and leased `running` states
+executed by the background dispatcher.
 
-`GET /api/v1/tasks`, `GET /api/v1/tasks/{id}`, and `GET /api/v1/audit` expose the records.
+`GET /api/v1/tasks`, `POST /api/v1/tasks`, `GET /api/v1/tasks/{id}`, and `GET /api/v1/audit`
+expose the task queue and audit trail.
 
 ## Host agent
 
@@ -199,24 +221,31 @@ persists addresses through the detected manager (ifupdown, systemd-networkd, net
 NetworkManager). Incus provisioning is a signed declarative spec: the center builds a join or init
 preseed and signs it with the agent CA key; the helper verifies the signature, installs through the
 host package manager when requested, runs `incus admin init --preseed`, waits for the local API,
-and records idempotent steps under `/var/lib/incus-fleet-helper`. Telemetry and eBPF remain later
-phases.
+and records idempotent steps under `/var/lib/incus-fleet-helper`. The agent also collects host and
+cgroup v2 telemetry (with optional eBPF probes) and can expose a direct `/metrics` listener; see
+[Resource monitoring](#resource-monitoring).
 
 ## Center mesh
 
 The optional Raft mesh gives centers leader election, a fencing term, and replicated agent-connection
 ownership. Any center can claim a durable host task, then relay it to the center holding the agent
 WebSocket through the operator-configured `control_address`. Browser sessions live in the shared
-PostgreSQL database, so leader failover does not log users out. Use three voters (two centers plus
-one witness is supported); losing quorum stops writes until an operator performs the documented
-forced-single recovery and rejoins the other nodes as learners. Cluster connections also support an
-ordered `endpoints` list with background failover.
+database (`rqlite` or `PostgreSQL`), so leader failover does not log users out. Use three voters
+(two centers plus one witness is supported); losing quorum stops writes until an operator performs
+the documented forced-single recovery and rejoins the other nodes as learners. Cluster connections
+also support an ordered `endpoints` list with background failover.
 
 ## High availability and lifecycle
 
-Host tasks carry `lease_owner`/`lease_until` and can be claimed by a worker with PostgreSQL
-`FOR UPDATE SKIP LOCKED` or a SQLite transaction. This is the coordination primitive for multiple
-center instances; the current synchronous HTTP path does not yet run a background dispatcher.
+Durable host tasks carry `lease_owner`/`lease_until` and are claimed atomically via a single
+conditional `UPDATE ... WHERE id = (SELECT ...)` statement so SQLite, rqlite (which has no
+cross-statement SQL transactions), and PostgreSQL behave identically. A background dispatcher
+(`ha.enabled`, running `taskrunner.Runner` for `agent.network`, `agent.bootstrap`, `agent.snapshot`,
+and `plugin.install`) claims `queued`/`dispatched` tasks as well as expired leased `running` tasks
+(`lease_until > 0` and expired, incrementing `attempt` while never touching unleased synchronous
+HTTP tasks). While a task executes, the worker renews its lease in the background, cancels
+execution immediately if lease renewal fails, and fences state and terminal writes by
+`lease_owner` so a displaced worker cannot overwrite a newer owner's progress.
 
 The center can serve a self-contained Linux installer (`agent.install`) that downloads the agent and
 helper, verifies their checksums, writes the CA/sudoers/systemd assets, enrolls with a one-time token,
@@ -230,10 +259,6 @@ Agent upgrades use a detached Ed25519 signature, a `.prev` backup, a `--version`
 restores the previous binary on failure, and an optional systemd restart. Audit records can be
 exported as JSONL or CSV.
 
-A background dispatcher (`ha.enabled`) claims queued `agent.network` tasks with database leases,
-renews the lease while the agent runs the task, and records success/failure. This lets multiple
-center instances share one PostgreSQL database without executing the same task twice.
-
 ## Shared assets and batch operations
 
 The asset library stores SSH public keys and scripts in the control-plane database. Keys are
@@ -241,6 +266,17 @@ de-duplicated by content. Batch operations resolve the same `instances.RunOps` p
 single-instance maintenance actions, so key injection, script execution, and power operations
 behave consistently across one or many instances. Targets run sequentially and independently;
 one failure does not abort the rest.
+
+## Plugin system
+
+External services integrate through a manifest specification (`internal/plugin`) and a checkpointed,
+rollback-capable install orchestrator (`internal/plugininstall`) that deploys each plugin as a
+managed Incus instance. Approved wiring overrides (such as metrics remote-write/query backends,
+log query backends, or notification sinks) are persisted in the control-plane database and restored
+on restart. Plugin UIs are served through a same-origin reverse proxy under `/plugin-ui/` with
+server-side role checks and segment-boundary path matching, and plugins authenticate back to fleet
+with scoped API tokens and receive signed event webhooks. See [plugins.md](plugins.md) for the
+full specification.
 
 ## Migration flow
 
@@ -258,7 +294,8 @@ whether to include snapshots, and whether to start the target (`auto_start`, def
 - live mode requires a running VM with `migration.stateful=true`;
 - the source root disk's storage pool must exist on the target.
 
-A per-instance lock (`source/instance`) prevents two migrations of the same instance.
+An in-process per-instance lock (`source/instance`) plus a database check (`FindActiveMigration`)
+prevents concurrent migrations of the same instance across centers sharing a database.
 
 ### Execution (asynchronous, 6h default timeout)
 
@@ -271,14 +308,12 @@ A per-instance lock (`source/instance`) prevents two migrations of the same inst
 4. `verifying` — live moves stop the source before target startup.
 5. `starting` — start the target when the migration is live, or when the source was running and
    `auto_start` is true.
-
-Live migration preserves the guest's network state. If the source and target clusters use
-different subnets, the guest can keep its source DHCP lease and become unreachable until it
-renews (for example `dhclient -r <if>` then `dhclient <if>`, or `networkctl reconfigure <if>`).
-The control plane does not run commands inside guests; use matching subnets or arrange a guest
-DHCP renewal after the move.
-6. For `move`, delete the source instance (`verifying` / "removing source"). For `copy`, restart
-   the source if it was stopped.
+6. For `move`, delete the source instance (`verifying` / "removing source"), then run a
+   best-effort guest DHCP lease renewal (`NetworkFixer`, supporting `dhclient`, `udhcpc`,
+   `systemd-networkd`, and `NetworkManager`) so a moved guest on a different cluster subnet picks
+   up a target-subnet address immediately. Guests with static addresses or without supported DHCP
+   tooling are logged without failing the migration. For `copy`, restart the source if it was
+   stopped.
 7. `done` — progress "complete".
 
 ```mermaid
@@ -297,71 +332,106 @@ stateDiagram-v2
     transferring --> failed
     verifying --> failed
     starting --> failed
+    preflight --> canceled
+    stopping --> canceled
+    transferring --> canceled
+    verifying --> canceled
+    starting --> canceled
     failed --> [*]
+    canceled --> [*]
     done --> [*]
 ```
 
 `stopping` and `starting` are conditional; `progress` carries the human-readable stage,
-including source removal after a successful `move`.
+including source removal and guest network restoration after a successful `move`.
 
 ### Rollback rules
 
-- If the source was stopped and the copy fails, the source is restarted.
+- If the source was stopped and the copy fails (or is canceled before the copy completes), the
+  source is restarted.
 - If a move fails after the copy completed but before the source deletion, the source is not
   restarted (the target copy exists; the operator decides what to keep).
 - If the source deletion fails after a successful copy, the migration is marked failed but both
   copies remain; the source is not restarted.
-- A process crash leaves the task non-final; the next startup marks it failed. Automatic
-  cleanup is not attempted.
+- A process crash leaves the task non-final; the next startup of that owning instance marks its
+  own interrupted tasks failed (`MarkInterrupted` scoped by `owner`). Automatic cleanup is not
+  attempted.
+- Terminal states (`done`, `failed`, `canceled`) are monotonic in the store (`UpdateMigration`
+  rejects overwrites of terminal rows), so late progress callbacks cannot resurrect a finished
+  migration.
 
 ### Status values
 
-`pending`, `preflight`, `stopping`, `transferring`, `starting`, `verifying`, `done`, `failed`.
-Progress text is a short stage label plus transfer metadata when Incus reports it.
+`pending`, `preflight`, `stopping`, `transferring`, `starting`, `verifying`, `done`, `failed`,
+`canceled`. Progress text is a short stage label plus transfer metadata when Incus reports it.
 
 ## Persistence
 
-Migration tasks, shared SSH keys, and shared scripts are persisted. Sessions, cluster
-summaries, and instance inventory are in memory.
+Three database drivers share one `SQLStore` API (`internal/store`) and versioned `schema_migrations`:
+`sqlite` (default), `rqlite` (distributed SQLite over HTTP/Raft), and `postgres` (`pgx`).
 
-```
-migrations(
-  id, source_cluster, target_cluster, instance, instance_type,
-  mode, live, status, progress, error, created_at, updated_at
-)
+Persisted tables include:
 
-keystones(id, name, public_key, comment, created_at)
+- **Operations & assets**: `migrations` (with `owner`), `keystones`, `scripts`, `answer_profiles`,
+  `registered_clusters`, `cluster_display_names`, `overlay_networks`.
+- **Auth & sessions**: `users`, `sessions` (used on `rqlite`/`postgres` or when mesh is enabled),
+  `api_tokens`.
+- **Host agents & tasks**: `agents`, `enrollment_tokens`, `agent_certs`, `host_tasks`,
+  `host_task_events`, `host_audit`.
+- **Plugins**: `installed_plugins`, `plugin_wiring`, `plugin_config`, `plugin_events`,
+  `plugin_health`.
 
-scripts(id, name, description, body, created_at, updated_at)
-```
+Cluster summaries, instance inventory, and the 1-hour telemetry ring buffer live in memory; browser
+sessions live in memory only on single-node SQLite deployments.
 
 - SQLite uses WAL and a single connection so in-memory test databases stay coherent.
+- rqlite speaks SQLite SQL over HTTP without cross-statement SQL transactions; atomic claims use
+  single conditional statements.
 - PostgreSQL uses `pgx` with `?` placeholders rebound to `$n`.
 - Timestamps are stored as Unix nanoseconds.
 - Identical public keys share a content-derived id, so storing the same key twice is a no-op.
 
 Migration history is operational data, not a source of truth for cluster state. Losing it does
-not lose instances. The key and script library is user content and should be included in
-database backups.
+not lose instances. Local accounts, API tokens, registered clusters, plugin state, and the
+key/script/profile library should be included in database backups.
 
 ## Authentication and sessions
 
-- The server has one shared admin token (`server.auth_token` or `INCUS_FLEET_AUTH_TOKEN`).
-- `POST /auth/login` compares the token in constant time and creates a random 32-byte session ID
-  stored in memory with a 12-hour TTL.
-- The browser receives `incus_fleet_session` as an `HttpOnly`, `SameSite=Lax`, path `/` cookie.
-  It is `Secure` when the request is TLS or carries `X-Forwarded-Proto: https`, so Caddy
-  termination is detected while plain-HTTP LAN testing still works.
-- Protected API routes accept either that cookie or `Authorization: Bearer <admin token>`.
-- Logout removes the session and expires the cookie.
-- Session IDs are not persisted and are not shared between app instances.
+- **Local accounts and RBAC**: Local users are persisted in `users` with bcrypt password hashes
+  (8-character minimum policy) and roles `admin`, `operator`, and `viewer`. Sign-in enforces per-IP
+  rate limiting, temporary account lockout (5 failed attempts / 15-minute window by default), and
+  dummy-hash verification for unknown usernames to avoid timing leaks.
+- **Bootstrap path**: Fresh deployments can seed the first local admin via
+  `INCUS_FLEET_BOOTSTRAP_ADMIN_USERNAME` and `INCUS_FLEET_BOOTSTRAP_ADMIN_PASSWORD`, or sign in
+  using the optional shared bootstrap token (`server.auth_token` / `INCUS_FLEET_AUTH_TOKEN`,
+  compared in constant time). Once any local account exists, the shared bootstrap token is
+  automatically retired.
+- **Browser sessions**: `POST /api/v1/auth/login` creates a random 32-byte session ID with a
+  12-hour TTL and sets `incus_fleet_session` (`HttpOnly`, `SameSite=Lax`, path `/`). It is marked
+  `Secure` when the request is TLS or carries `X-Forwarded-Proto: https` from a loopback/private
+  reverse proxy, so Caddy TLS termination is detected while plain-HTTP LAN testing still works.
+  Logout removes the session and expires the cookie; `GET /api/v1/auth/sessions` lists active
+  sessions and administrators can revoke all sessions for a user via
+  `POST /api/v1/users/{id}/sessions/revoke`.
+- **Session storage**: Single-node SQLite keeps sessions in process memory. Shared-database
+  (`rqlite` or `PostgreSQL`) and mesh deployments persist sessions in the `sessions` table with
+  periodic cleanup every 10 minutes.
+- **Scoped API tokens**: Machine clients and installed plugins authenticate with
+  `Authorization: Bearer <token>` using scoped API tokens (`internal/auth/tokens.go`, stored as
+  SHA-256 hashes; the plaintext secret is shown once at creation). Tokens carry granular scopes
+  (such as `read:clusters`, `write:instances`, `read:metrics`, `manage:plugins`, where
+  `write:<resource>` implies `read:<resource>`) enforced across core API routes. Non-admin callers
+  can list, create, and revoke only their own tokens and cannot mint scopes exceeding their own.
+- **Plugin UI proxy**: `/plugin-ui/` routes enforce `read:plugins` plus the plugin's declared
+  required role (`viewer`/`operator`/`admin`) server-side, with segment-boundary path matching.
 
 ### Sticky sessions
 
-Because sessions live in one process, Caddy must pin a browser to one upstream. The sample
-Caddyfile uses `lb_policy cookie`, not round-robin. API clients using the bearer token do not
-need stickiness. If an app instance restarts or becomes unavailable, its sessions are lost and
-the user signs in again.
+Only single-node SQLite deployments keep sessions in process memory and need Caddy sticky sessions
+(`lb_policy cookie`). When multiple center instances share `rqlite` or `PostgreSQL` (or run with
+the center mesh), browser sessions live in the shared database so any instance can serve any
+browser without logging users out on failover. API clients using Bearer API tokens never need
+stickiness.
 
 ## Frontend
 
@@ -381,22 +451,30 @@ the user signs in again.
 
 ## Security headers
 
-The HTTP handler sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
-`Referrer-Policy: same-origin`, and a restrictive CSP. JSON error responses never include
-stack traces. Underlying error text is returned to the caller for 5xx responses while the full
-error and request context are also logged server-side.
+The HTTP handler sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN` (allowing
+same-origin plugin UI iframes while blocking cross-origin framing), `Referrer-Policy: same-origin`,
+`Strict-Transport-Security: max-age=31536000; includeSubDomains`, and a restrictive CSP with
+`frame-ancestors 'self'`. JSON error responses never include stack traces. Underlying error text
+is returned to the caller for 5xx responses while the full error and request context are also
+logged server-side.
 
 ## Scaling and expansion
 
-- To add a cluster, add a config entry with its endpoint and certificate, trust the certificate
-  on that cluster, and restart or reconnect. No app-cluster membership is required.
-- To add a node to an Incus cluster, use normal Incus cluster join procedures; this app needs
-  no change.
+- To add a cluster, add a config entry with its endpoint and certificate (or register it at runtime
+  through the UI/API), trust the certificate on that cluster, and reconnect if needed. No Incus
+  cluster membership across sites is required.
+- To add a node to an Incus cluster, use normal Incus cluster join procedures (or the agent-first
+  Add node flow); no control-plane redesign is needed.
 - To add an app instance, deploy the same binary/config shape on another host and add it to the
-  Caddy upstream pool. It will share no state with existing instances; that is intentional.
-- The centralized migration lock is per process. Two app instances can attempt the same
-  instance migration concurrently. Incus itself will reject conflicting operations, and the
-  target existence check limits damage, but multi-instance coordination is not provided.
+  Caddy upstream pool. With SQLite each instance stays independent; pointing instances at a shared
+  `rqlite` cluster or `PostgreSQL` database shares users, sessions, API tokens, assets, plugin
+  state, host task leases, and migration records (with the optional Raft mesh for replicated agent
+  ownership and task relay).
+- Migration deduplication uses an in-process lock (`source/instance`) plus `FindActiveMigration`
+  against the database, preventing duplicate migrations across centers sharing a database (Incus
+  itself also rejects conflicting operations). Each migration still executes in the submitting
+  center's process and is not auto-resumed after a crash; on restart, `MarkInterrupted` only fails
+  tasks owned by that instance.
 
 ## Observability
 

@@ -27,20 +27,24 @@
 - 迁移失败或中断时自动恢复源实例运行
 - 镜像导入、一键分发到其他集群、缓存镜像刷新
 - ISO 安装镜像上传与空白虚拟机启动，用于手动安装系统
-- 浏览器内的 Exec 终端、串行控制台与 SPICE 远程桌面
+- 浏览器内的 Exec 终端、串行控制台、基于 QMP 的 Web 图形控制台与 SPICE 远程桌面
 - 客户机文件管理、设备挂载、快照、克隆、重建、密码/密钥注入
 - 共享 SSH 公钥与脚本库，支持跨集群批量执行
-- 默认 SQLite；初始化时可选 PostgreSQL
+- 默认 SQLite；多实例部署可选 rqlite 或 PostgreSQL
 - 单个 Go 二进制，内嵌 Vue UI
-- 管理员 token 登录，HttpOnly 会话；自动化可用 Bearer token
+- 本地用户管理（bcrypt）、RBAC（`admin`/`operator`/`viewer`）、细粒度作用域 API Token 与
+  HttpOnly 会话管理（单节点 SQLite 存于内存，rqlite/PostgreSQL 或 mesh 部署存于数据库）
 - 每个部署使用独立客户端证书连接集群
+- 插件系统：支持基于清单的插件目录、一键部署为 Incus 实例、持久化 wiring 覆写、同源反向代理、
+  细粒度 API Token 与事件 Webhook
 - 可选 Rust 主机 agent（alpha）：一次性注册、mTLS WebSocket、facts/心跳，并可通过短生命周期特权 helper 执行允许列表内的主机网络变更和签名 Incus 引导
 - Agent 主机与 cgroup v2 实例指标、可选 eBPF 计数器、中心 1 小时缓冲、JSON/Prometheus/CSV 导出、Prometheus/VictoriaMetrics remote write 与查询代理、HTTP SD、数据库任务 lease、证书轮换/吊销、签名 agent 升级、审计导出、原生 netlink 写入、
 agent 后端节点网络路由、一条命令完成 agent 安装的 agent-first 上线、带可选 Raft mesh 的 HA 任务 dispatcher、
 证书自动续期和 agent 指标直连抓取
 
-> 在线迁移会保留客户机网络状态。若两个集群使用不同网段，迁移后需在客户机内
-> 重新获取 DHCP（或让两个集群使用相同网段）。
+> 在线迁移会保留客户机网络状态。跨集群移动后，Incus Fleet 会尽力在客户机内自动续约
+> DHCP；若两个集群使用不同网段且客户机缺少受支持的 DHCP 客户端（或使用静态地址），请
+> 在迁移后更新客户机网络配置（或让两个集群使用相同网段）。
 
 ## 架构概览
 
@@ -74,7 +78,7 @@ flowchart LR
 - Rust 1.99 或更新版本（可选主机 agent）
 - 两个或更多可通过 HTTPS 访问的 Incus 集群
 - 被每个集群信任的客户端证书
-- SQLite（默认）或 PostgreSQL
+- SQLite（默认）、rqlite 或 PostgreSQL
 
 ## 快速开始
 
@@ -95,7 +99,9 @@ INCUS_FLEET_AUTH_TOKEN="$(openssl rand -hex 32)" ./bin/incus-fleet -config confi
 INCUS_FLEET_AUTH_TOKEN="..." ./bin/incus-fleet -config config.local.yaml
 ```
 
-打开 `http://127.0.0.1:8080`，用管理员 token 登录。
+打开 `http://127.0.0.1:8080`，使用引导 token 登录以创建首个本地管理员账号（也可通过设置
+`INCUS_FLEET_BOOTSTRAP_ADMIN_USERNAME` 与 `INCUS_FLEET_BOOTSTRAP_ADMIN_PASSWORD` 在启动时自动
+初始化）。首个本地账号创建后，引导 token 会自动失效。
 
 配置参考与完整部署步骤见 [docs/zh/deployment.md](deployment.md)。
 HTTP API 见 [docs/zh/api.md](api.md)，日常操作见
@@ -160,12 +166,15 @@ cmd/incus-fleet-helper 短生命周期特权主机 helper
 api/                   protobuf 定义（主机 agent、Prometheus remote write）
 internal/app           服务装配与 HTTP 生命周期
 internal/assets        共享公钥/脚本库与批量操作
-internal/auth          管理员 token、bcrypt 用户、API token 与会话
+internal/auth          引导 token、bcrypt 用户、RBAC、细粒度 API token 与会话
 internal/clusters      Incus 连接管理与集群摘要
 internal/config        YAML 配置加载与校验
-internal/httpapi       REST API 与内嵌 SPA 处理
+internal/console       基于 QMP Unix socket 的图形控制台
+internal/httpapi       REST API、插件反代与内嵌 SPA 处理
 internal/instances     实例清单、运维、镜像、ISO、SPICE
 internal/migrations    迁移编排与回滚
+internal/plugin        插件清单注册表、wiring 与事件 webhook
+internal/plugininstall 插件一键安装编排器
 internal/store         SQLite/rqlite/PostgreSQL 持久化
 internal/testutil      Incus API 测试替身
 agent/                 可选 Rust 主机 agent 与 eBPF 探针
@@ -181,12 +190,15 @@ web/                   Vue 3 + TypeScript + Vite + Element Plus UI
 
 ## 安全
 
-- 管理员 token、客户端私钥和数据库凭据都应按机密信息保管。
+- 引导 token、用户密码、API token、客户端私钥和数据库凭据都应按机密信息保管。
 - 示例配置只包含占位符。
 - 集群地址必须使用 HTTPS 和固定客户端证书；不使用信任 token。
-- UI 不在浏览器存储中保存 token，登录时换取 HttpOnly Cookie。
-- SPICE 在集群成员网卡上监听且无票据认证，请用防火墙限制分配的端口范围
-  （5910-5989）。
+- UI 不在浏览器存储中保存凭据；登录通过本地账号凭据（或首个本地账号创建前的引导 token）
+  换取 HttpOnly 会话 Cookie，自动化脚本与插件使用细粒度作用域 Bearer API Token 认证
+  （落盘仅保存 SHA-256 哈希）。
+- Web 图形控制台使用每台虚拟机的 QMP Unix socket（经宿主机运维通道）或 Incus VGA 控制台，
+  不暴露网络监听端口；受管的 SPICE 监听已收敛为仅绑定回环地址（`127.0.0.1`），不再监听集群
+  业务网卡，并通过经认证的 WebSocket 端点访问。
 - 漏洞请按 [SECURITY.zh-CN.md](SECURITY.zh-CN.md) 私下报告。
 
 ## 贡献

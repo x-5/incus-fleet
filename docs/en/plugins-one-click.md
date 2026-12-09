@@ -65,7 +65,7 @@ only carries capacity and usage totals Fleet can read directly.
    name; keep the defaults or adjust them. Leave the member as **Auto** to schedule.
 
    To share the service outside the Incus bridge, enable **Share on the LAN** and
-   pick a host address (the cluster endpoint's 192.168.6x address is offered) plus
+   pick a host address (the cluster endpoint's host LAN address is offered) plus
    a port. Fleet adds a proxy device on that host, and the resulting
    `http://<address>:<port>` is shown on the plugin's overview page afterwards.
 

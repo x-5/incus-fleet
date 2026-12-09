@@ -103,7 +103,7 @@ type Request struct {
 	MountPoint     string            `json:"mount_point,omitempty"`
 	StoragePool    string            `json:"storage_pool,omitempty"`
 	// LANAccess asks the installer to expose the service on a host address so
-	// clients outside the Incus bridge (the 192.168.6x LAN) can reach it.
+	// clients outside the Incus bridge (the host LAN) can reach it.
 	LANAccess              bool              `json:"lan_access,omitempty"`
 	LANListenIP            string            `json:"lan_listen_ip,omitempty"`
 	LANPort                int               `json:"lan_port,omitempty"`
