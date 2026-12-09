@@ -6,7 +6,7 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -28,9 +28,11 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Go build, test, coverage gate
+      - name: Go vet, build, test, coverage gate
         run: |
+          go vet ./cmd/... ./internal/... ./web
           go build ./cmd/... ./internal/... ./web
+          go build -tags noui ./cmd/incus-fleet
           go test ./cmd/... ./internal/... ./web
           packages=$(go list ./internal/... | grep -v -E '/internal/(testutil|agentpb|prompb)' | paste -sd, -)
           go test -coverpkg="$packages" -coverprofile=coverage.out ./cmd/... ./internal/... ./web
@@ -40,9 +42,9 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.3
-      - name: Frontend lint, typecheck, test, build
+      - name: Frontend lint, typecheck, coverage, build
         working-directory: web
-        run: bun install --frozen-lockfile && bun run lint && bun run typecheck && bun run test && bun run build
+        run: bun install --frozen-lockfile && bun run lint && bun run typecheck && bun run coverage && bun run build
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - uses: dtolnay/rust-toolchain@stable
@@ -101,6 +103,7 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           ldflags="-s -w -X github.com/mickeyzzc/incus-fleet/internal/version.Version=$version -X github.com/mickeyzzc/incus-fleet/internal/version.Commit=${GITHUB_SHA::7} -X github.com/mickeyzzc/incus-fleet/internal/version.BuildDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           go build -trimpath -ldflags "$ldflags" -o dist/incus-fleet-linux-${{ matrix.arch }} ./cmd/incus-fleet
+          go build -tags noui -trimpath -ldflags "$ldflags" -o dist/incus-fleet-server-linux-${{ matrix.arch }} ./cmd/incus-fleet
           go build -trimpath -ldflags "$ldflags" -o dist/incus-fleet-helper-linux-${{ matrix.arch }} ./cmd/incus-fleet-helper
 
       - uses: dtolnay/rust-toolchain@stable
@@ -126,7 +129,7 @@ jobs:
           version: ${pkgver}
           release: 1
           vendor: Incus Fleet
-          homepage: https://github.com/mickeyzzc/incus-fleet
+          homepage: https://github.com/${{ github.repository }}
           maintainer: Incus Fleet Maintainers <maintainers@incus-fleet.example>
           description: ${summary}
           license: AGPL-3.0-only
@@ -188,8 +191,8 @@ jobs:
       - name: Checksums and archive
         run: |
           cd dist
-          sha256sum incus-fleet-linux-${{ matrix.arch }} incus-fleet-helper-linux-${{ matrix.arch }} incus-fleet-agent-linux-${{ matrix.arch }} *.deb *.rpm > SHA256SUMS-${{ matrix.arch }}
-          tar czf incus-fleet-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}.tar.gz incus-fleet-linux-${{ matrix.arch }} incus-fleet-helper-linux-${{ matrix.arch }} incus-fleet-agent-linux-${{ matrix.arch }} SHA256SUMS-${{ matrix.arch }}
+          sha256sum incus-fleet-linux-${{ matrix.arch }} incus-fleet-server-linux-${{ matrix.arch }} incus-fleet-helper-linux-${{ matrix.arch }} incus-fleet-agent-linux-${{ matrix.arch }} *.deb *.rpm > SHA256SUMS-${{ matrix.arch }}
+          tar czf incus-fleet-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}.tar.gz incus-fleet-linux-${{ matrix.arch }} incus-fleet-server-linux-${{ matrix.arch }} incus-fleet-helper-linux-${{ matrix.arch }} incus-fleet-agent-linux-${{ matrix.arch }} SHA256SUMS-${{ matrix.arch }}
 
       - uses: actions/upload-artifact@v4
         with:
@@ -197,10 +200,142 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  docker:
+    name: Publish container image (${{ matrix.target }})
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: all-in-one
+            image: incus-fleet
+            kind: go
+          - target: server
+            image: incus-fleet-server
+            kind: go
+          - target: stateless
+            image: incus-fleet-stateless
+            kind: go
+          - target: web
+            image: incus-fleet-web
+            kind: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Prepare release metadata
+        id: vars
+        run: |
+          echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Build linux/amd64 image for verification
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: local/${{ matrix.image }}:release
+          build-args: |
+            VERSION=${{ steps.vars.outputs.version }}
+            COMMIT=${{ steps.vars.outputs.short_sha }}
+            BUILD_DATE=${{ steps.vars.outputs.build_date }}
+          cache-from: type=gha,scope=release-${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.target }}
+
+      - name: Verify non-root and read-only smoke test
+        env:
+          IMAGE: local/${{ matrix.image }}:release
+          TARGET: ${{ matrix.target }}
+          KIND: ${{ matrix.kind }}
+        run: |
+          user=$(docker inspect --format '{{.Config.User}}' "$IMAGE")
+          echo "Configured USER: $user"
+          if [ -z "$user" ] || [ "$user" = "root" ] || [ "$user" = "0" ] || [ "$user" = "0:0" ] || [[ "$user" == 0:* ]] || [[ "$user" == root:* ]]; then
+            echo "error: image must configure a non-root USER"
+            exit 1
+          fi
+
+          if [ "$KIND" = "go" ]; then
+            out=$(docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid --cap-drop=ALL "$IMAGE" -version)
+            echo "$out"
+            echo "$out" | grep -q "incus-fleet"
+            if [ "$TARGET" = "stateless" ]; then
+              if docker run --rm --entrypoint /bin/sh "$IMAGE" -c true >/dev/null 2>&1; then
+                echo "error: stateless scratch image must not ship /bin/sh"
+                exit 1
+              fi
+            fi
+          else
+            cid=$(docker run -d --read-only --tmpfs /tmp:rw,noexec,nosuid --cap-drop=ALL \
+              -p 127.0.0.1:18080:8080 -e API_UPSTREAM=http://127.0.0.1:8080 "$IMAGE")
+            trap 'docker logs "$cid" || true; docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+            uid=$(docker exec "$cid" id -u)
+            if [ "$uid" = "0" ]; then
+              echo "error: web container ran as root (uid 0)"
+              exit 1
+            fi
+            for _ in $(seq 1 20); do
+              if curl -fsS http://127.0.0.1:18080/healthz | grep -qx "ok"; then
+                break
+              fi
+              sleep 0.5
+            done
+            curl -fsS http://127.0.0.1:18080/healthz | grep -qx "ok"
+            curl -fsS http://127.0.0.1:18080/ | grep -iq "<html"
+          fi
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate OCI metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ steps.vars.outputs.owner }}/${{ matrix.image }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+          labels: |
+            org.opencontainers.image.licenses=AGPL-3.0-only
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.vars.outputs.version }}
+            COMMIT=${{ steps.vars.outputs.short_sha }}
+            BUILD_DATE=${{ steps.vars.outputs.build_date }}
+          cache-from: type=gha,scope=release-${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.target }}
+
   release:
     name: Publish GitHub release
-    needs: build
+    needs: [build, docker]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
