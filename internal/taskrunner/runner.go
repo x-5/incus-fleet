@@ -17,7 +17,7 @@ import (
 type Store interface {
 	ClaimHostTask(ctx context.Context, worker string, lease time.Duration) (*store.HostTask, error)
 	RenewHostTaskLease(ctx context.Context, id, worker string, until time.Time) error
-	UpdateHostTask(ctx context.Context, task *store.HostTask) error
+	UpdateHostTaskOwned(ctx context.Context, task *store.HostTask, owner string) error
 	AppendHostTaskEvent(ctx context.Context, event *store.HostTaskEvent) error
 	ReleaseHostTask(ctx context.Context, id, worker string) error
 }
@@ -91,11 +91,29 @@ func (r *Runner) RunOnce(ctx context.Context) (*store.HostTask, error) {
 		return nil, err
 	}
 
-	renewCtx, cancelRenew := context.WithCancel(ctx)
+	now := time.Now().UTC()
+	task.State = store.HostTaskRunning
+	task.StartedAt = now
+	task.UpdatedAt = now
+	if err := r.store.UpdateHostTaskOwned(ctx, task, r.worker); err != nil {
+		return task, err
+	}
+	_ = r.store.AppendHostTaskEvent(ctx, &store.HostTaskEvent{
+		ID: store.NewID(), TaskID: task.ID, At: now, State: store.HostTaskRunning, Message: "started",
+	})
+
+	execCtx, cancelExec := context.WithCancel(ctx)
+	defer cancelExec()
+
+	renewCtx, cancelRenew := context.WithCancel(execCtx)
 	renewDone := make(chan struct{})
+	renewInterval := r.lease / 2
+	if renewInterval <= 0 {
+		renewInterval = time.Millisecond
+	}
 	go func() {
 		defer close(renewDone)
-		ticker := time.NewTicker(r.lease / 2)
+		ticker := time.NewTicker(renewInterval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -103,24 +121,15 @@ func (r *Runner) RunOnce(ctx context.Context) (*store.HostTask, error) {
 				return
 			case <-ticker.C:
 				if err := r.store.RenewHostTaskLease(renewCtx, task.ID, r.worker, time.Now().UTC().Add(r.lease)); err != nil {
-					r.logger.Warn("task lease renewal failed", "task", task.ID, "error", err)
+					if renewCtx.Err() == nil {
+						r.logger.Warn("task lease renewal failed", "task", task.ID, "worker", r.worker, "error", err)
+					}
+					cancelExec()
+					return
 				}
 			}
 		}
 	}()
-
-	now := time.Now().UTC()
-	task.State = store.HostTaskRunning
-	task.StartedAt = now
-	task.UpdatedAt = now
-	if err := r.store.UpdateHostTask(ctx, task); err != nil {
-		cancelRenew()
-		<-renewDone
-		return task, err
-	}
-	_ = r.store.AppendHostTaskEvent(ctx, &store.HostTaskEvent{
-		ID: store.NewID(), TaskID: task.ID, At: now, State: store.HostTaskRunning, Message: "started",
-	})
 
 	handler := r.handlers[task.Type]
 	var (
@@ -130,7 +139,7 @@ func (r *Runner) RunOnce(ctx context.Context) (*store.HostTask, error) {
 	if handler == nil {
 		runErr = fmt.Errorf("taskrunner: no handler registered for %q", task.Type)
 	} else {
-		summary, runErr = safeRun(ctx, handler, task)
+		summary, runErr = safeRun(execCtx, handler, task)
 	}
 
 	cancelRenew()
@@ -153,7 +162,7 @@ func (r *Runner) RunOnce(ctx context.Context) (*store.HostTask, error) {
 			task.Progress = summary
 		}
 	}
-	if err := r.store.UpdateHostTask(context.Background(), task); err != nil {
+	if err := r.store.UpdateHostTaskOwned(context.Background(), task, r.worker); err != nil {
 		return task, err
 	}
 	_ = r.store.AppendHostTaskEvent(context.Background(), &store.HostTaskEvent{

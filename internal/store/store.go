@@ -11,9 +11,8 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"    // PostgreSQL driver
-	_ "github.com/rqlite/gorqlite/stdlib" // rqlite (distributed SQLite) driver
-	_ "modernc.org/sqlite"                // Pure-Go SQLite driver
+	_ "github.com/jackc/pgx/v5/stdlib" // PostgreSQL driver
+	_ "modernc.org/sqlite"             // Pure-Go SQLite driver
 )
 
 // ErrNotFound is returned when a requested record does not exist.
@@ -116,9 +115,10 @@ func Open(ctx context.Context, driver, dsn string) (*SQLStore, error) {
 		// against the rest of the cluster. PRAGMA and single-connection limits
 		// are SQLite-file concerns and must not be applied here.
 		//
-		// The wrapper driver is used rather than the upstream one because
-		// rqlite returns integers as JSON numbers, which decode to float64 and
-		// then fail to Scan into int64. See rqlite_driver.go.
+		// The custom driver is used rather than gorqlite/stdlib because
+		// gorqlite decodes JSON numbers to float64, truncating 64-bit Unix
+		// nanosecond timestamps and failing to Scan into int64. See
+		// rqlite_driver.go.
 		db, err = sql.Open(rqliteDriverName, dsn)
 		if err != nil {
 			return nil, fmt.Errorf("store: open rqlite: %w", err)
@@ -193,9 +193,13 @@ func (s *SQLStore) CreateMigration(ctx context.Context, migration *Migration) er
 	return nil
 }
 
-// UpdateMigration updates mutable migration fields.
+// UpdateMigration updates mutable migration fields while the migration is still
+// non-terminal. Updates against a migration already in a terminal state (done,
+// failed, or canceled) leave the row untouched and return ErrConflict.
 func (s *SQLStore) UpdateMigration(ctx context.Context, migration *Migration) error {
-	const query = `UPDATE migrations SET status = ?, progress = ?, error = ?, updated_at = ? WHERE id = ?`
+	const query = `UPDATE migrations
+		SET status = ?, progress = ?, error = ?, updated_at = ?
+		WHERE id = ? AND status NOT IN ('done', 'failed', 'canceled')`
 
 	res, err := s.db.ExecContext(ctx, s.rebind(query), //nolint:gosec // query is a constant; rebind only swaps placeholders
 		migration.Status,
@@ -213,7 +217,15 @@ func (s *SQLStore) UpdateMigration(ctx context.Context, migration *Migration) er
 		return fmt.Errorf("store: update migration rows: %w", err)
 	}
 	if n == 0 {
-		return ErrNotFound
+		var exists int
+		err := s.db.QueryRowContext(ctx, s.rebind(`SELECT 1 FROM migrations WHERE id = ?`), migration.ID).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("store: check migration: %w", err)
+		}
+		return ErrConflict
 	}
 
 	return nil

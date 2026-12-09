@@ -111,6 +111,47 @@ func TestUpdateMigrationNotFound(t *testing.T) {
 	}
 }
 
+func TestUpdateMigrationTerminalMonotonicity(t *testing.T) {
+	ctx := context.Background()
+	s := openSQLite(t)
+
+	for _, terminalStatus := range []string{"done", "failed", "canceled"} {
+		t.Run(terminalStatus, func(t *testing.T) {
+			m := testMigration("m-" + terminalStatus)
+			m.Status = "transferring"
+			if err := s.CreateMigration(ctx, m); err != nil {
+				t.Fatalf("CreateMigration() error = %v", err)
+			}
+
+			m.Status = terminalStatus
+			m.Progress = "final"
+			m.Error = "terminal detail"
+			m.UpdatedAt = m.UpdatedAt.Add(time.Second)
+			if err := s.UpdateMigration(ctx, m); err != nil {
+				t.Fatalf("UpdateMigration(terminal) error = %v", err)
+			}
+
+			// Late async progress update must not resurrect a finished migration.
+			stale := *m
+			stale.Status = "transferring"
+			stale.Progress = "50%"
+			stale.Error = ""
+			stale.UpdatedAt = m.UpdatedAt.Add(time.Second)
+			if err := s.UpdateMigration(ctx, &stale); !errors.Is(err, ErrConflict) {
+				t.Fatalf("UpdateMigration(after %s) = %v, want ErrConflict", terminalStatus, err)
+			}
+
+			got, err := s.GetMigration(ctx, m.ID)
+			if err != nil {
+				t.Fatalf("GetMigration() error = %v", err)
+			}
+			if got.Status != terminalStatus || got.Progress != "final" || got.Error != "terminal detail" || !got.UpdatedAt.Equal(m.UpdatedAt) {
+				t.Fatalf("stored migration mutated = %#v", got)
+			}
+		})
+	}
+}
+
 func TestMarkInterrupted(t *testing.T) {
 	ctx := context.Background()
 	s := openSQLite(t)

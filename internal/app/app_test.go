@@ -23,9 +23,12 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/lxc/incus/v7/shared/api"
+
 	"github.com/mickeyzzc/incus-fleet/internal/agentgw"
 	"github.com/mickeyzzc/incus-fleet/internal/clusters"
 	"github.com/mickeyzzc/incus-fleet/internal/config"
+	"github.com/mickeyzzc/incus-fleet/internal/migrations"
 	"github.com/mickeyzzc/incus-fleet/internal/store"
 	"github.com/mickeyzzc/incus-fleet/internal/testutil/incusfake"
 )
@@ -782,5 +785,99 @@ func TestNewSecretReadFailures(t *testing.T) {
 		WithDialer(testDialer(&incusfake.Server{}, &incusfake.Server{})),
 	); err == nil {
 		t.Fatal("New() should fail when the query token file is missing")
+	}
+}
+
+func TestCloseWaitsForInFlightMigrations(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	source := &incusfake.Server{
+		Instance: &api.Instance{
+			Name:            "web",
+			Type:            "container",
+			Status:          "Running",
+			StatusCode:      api.Running,
+			ExpandedConfig:  api.ConfigMap{},
+			ExpandedDevices: api.DevicesMap{"root": {"pool": "default"}},
+		},
+	}
+	target := &incusfake.Server{
+		RemoteOperation: &incusfake.RemoteOperation{
+			Target: &api.Operation{StatusCode: api.Success, Status: "Success"},
+			WaitFunc: func() error {
+				close(started)
+				<-release
+				return nil
+			},
+		},
+	}
+
+	application, err := New(ctx, cfg, testLogger(),
+		WithDialer(testDialer(source, target)),
+		WithStaticFS(staticFS()),
+	)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	m, err := application.migrations.Submit(ctx, migrations.Request{
+		SourceCluster: "c1",
+		TargetCluster: "c2",
+		Instance:      "web",
+		Mode:          migrations.ModeMove,
+	})
+	if err != nil {
+		close(release)
+		_ = application.Close()
+		t.Fatalf("Submit() error = %v", err)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		close(release)
+		_ = application.Close()
+		t.Fatal("migration did not reach transfer stage")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- application.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close() returned while migration was still running: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() did not return after migration completed")
+	}
+
+	// Reopen the database to verify the migration persisted its terminal status
+	// before Close() shut down the store.
+	st, err := store.Open(ctx, cfg.Database.Driver, cfg.Database.DSN)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	got, err := st.GetMigration(ctx, m.ID)
+	if err != nil {
+		t.Fatalf("GetMigration() error = %v", err)
+	}
+	if got.Status != migrations.StatusDone {
+		t.Fatalf("migration status after Close() = %q, want %q", got.Status, migrations.StatusDone)
 	}
 }

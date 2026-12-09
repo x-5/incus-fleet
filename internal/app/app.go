@@ -69,6 +69,7 @@ type App struct {
 	logger       *slog.Logger
 	store        *store.SQLStore
 	clusters     *clusters.Manager
+	migrations   *migrations.Service
 	server       *http.Server
 	agentGW      *agentgw.Gateway
 	agentTLS     *tls.Config
@@ -557,6 +558,7 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger, opts ...O
 		logger:       logger,
 		store:        st,
 		clusters:     manager,
+		migrations:   migrationsService,
 		server:       server,
 		agentGW:      agentGW,
 		agentTLS:     agentTLS,
@@ -669,8 +671,12 @@ func (a *App) Run(ctx context.Context) error {
 	}
 }
 
-// Close releases database and cluster resources.
+// Close waits for in-flight migrations and releases database and cluster
+// resources.
 func (a *App) Close() error {
+	if a.migrations != nil {
+		a.migrations.Wait()
+	}
 	if a.remoteWrite != nil {
 		a.remoteWrite.Close()
 	}

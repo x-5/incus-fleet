@@ -769,3 +769,151 @@ func TestHostTaskNilAndMissingGuards(t *testing.T) {
 		t.Fatal("RecordHostAudit(nil) should fail")
 	}
 }
+
+func TestClaimHostTaskReclaimsExpiredRunningLease(t *testing.T) {
+	ctx := context.Background()
+	s := openSQLite(t)
+	now := time.Now().UTC()
+
+	task := &HostTask{
+		ID: "task-reclaim", Cluster: "c1", Member: "node-a", Type: "agent.network",
+		State: HostTaskQueued, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := s.CreateHostTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+
+	claimed, err := s.ClaimHostTask(ctx, "worker-1", 20*time.Millisecond)
+	if err != nil {
+		t.Fatalf("ClaimHostTask(worker-1) error = %v", err)
+	}
+	if claimed.Attempt != 1 || claimed.LeaseOwner != "worker-1" || claimed.State != HostTaskDispatched {
+		t.Fatalf("initial claim = %#v", claimed)
+	}
+
+	claimed.State = HostTaskRunning
+	claimed.StartedAt = time.Now().UTC()
+	claimed.UpdatedAt = claimed.StartedAt
+	if err := s.UpdateHostTaskOwned(ctx, claimed, "worker-1"); err != nil {
+		t.Fatalf("UpdateHostTaskOwned(running) error = %v", err)
+	}
+
+	// Active running lease must not be stolen before expiry.
+	if _, err := s.ClaimHostTask(ctx, "worker-2", time.Minute); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("claim during active running lease = %v, want ErrNotFound", err)
+	}
+
+	time.Sleep(35 * time.Millisecond)
+
+	reclaimed, err := s.ClaimHostTask(ctx, "worker-2", time.Minute)
+	if err != nil {
+		t.Fatalf("ClaimHostTask(worker-2 after expiry) error = %v", err)
+	}
+	if reclaimed.ID != task.ID || reclaimed.LeaseOwner != "worker-2" || reclaimed.State != HostTaskDispatched || reclaimed.Attempt != 2 {
+		t.Fatalf("reclaimed = %#v", reclaimed)
+	}
+
+	// Stale worker-1 writes must be rejected and leave worker-2's state intact.
+	claimed.State = HostTaskSucceeded
+	claimed.Result = "succeeded"
+	if err := s.UpdateHostTaskOwned(ctx, claimed, "worker-1"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale UpdateHostTaskOwned() = %v, want ErrConflict", err)
+	}
+
+	stored, err := s.GetHostTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.LeaseOwner != "worker-2" || stored.State != HostTaskDispatched || stored.Attempt != 2 {
+		t.Fatalf("stored after stale write = %#v", stored)
+	}
+}
+
+func TestClaimHostTaskIgnoresSynchronousRunningTasks(t *testing.T) {
+	ctx := context.Background()
+	s := openSQLite(t)
+	past := time.Now().UTC().Add(-time.Hour)
+
+	tasks := []*HostTask{
+		{
+			// Synchronous HTTP task shape inserted by httpapi.beginHostTask.
+			ID: "sync-running", Cluster: "c1", Member: "node-a", Type: "node.route.add",
+			State: HostTaskRunning, Attempt: 1, CreatedAt: past, StartedAt: past, UpdatedAt: past,
+		},
+		{
+			ID: "running-zero-lease", Cluster: "c1", Member: "node-a", Type: "node.route.add",
+			State: HostTaskRunning, LeaseOwner: "worker-1", Attempt: 1, CreatedAt: past, UpdatedAt: past,
+		},
+		{
+			ID: "running-no-owner", Cluster: "c1", Member: "node-a", Type: "node.route.add",
+			State: HostTaskRunning, LeaseUntil: past, Attempt: 1, CreatedAt: past, UpdatedAt: past,
+		},
+		{
+			ID: "done-expired-lease", Cluster: "c1", Member: "node-a", Type: "agent.network",
+			State: HostTaskSucceeded, LeaseOwner: "worker-1", LeaseUntil: past, Attempt: 1, CreatedAt: past, UpdatedAt: past,
+		},
+		{
+			ID: "failed-expired-lease", Cluster: "c1", Member: "node-a", Type: "agent.network",
+			State: HostTaskFailed, LeaseOwner: "worker-1", LeaseUntil: past, Attempt: 1, CreatedAt: past, UpdatedAt: past,
+		},
+	}
+	for _, task := range tasks {
+		if err := s.CreateHostTask(ctx, task); err != nil {
+			t.Fatalf("CreateHostTask(%s) error = %v", task.ID, err)
+		}
+	}
+
+	if got, err := s.ClaimHostTask(ctx, "worker-2", time.Minute); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ClaimHostTask() = %#v, %v; want ErrNotFound", got, err)
+	}
+
+	syncTask, err := s.GetHostTask(ctx, "sync-running")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if syncTask.State != HostTaskRunning || syncTask.LeaseOwner != "" || !syncTask.LeaseUntil.IsZero() || syncTask.Attempt != 1 {
+		t.Fatalf("sync task mutated = %#v", syncTask)
+	}
+}
+
+func TestUpdateHostTaskOwnedGuards(t *testing.T) {
+	ctx := context.Background()
+	s := openSQLite(t)
+	now := time.Now().UTC()
+
+	if err := s.UpdateHostTaskOwned(ctx, nil, "worker-1"); err == nil {
+		t.Fatal("UpdateHostTaskOwned(nil) expected error")
+	}
+	if err := s.UpdateHostTaskOwned(ctx, &HostTask{ID: "t1"}, ""); !errors.Is(err, ErrConflict) {
+		t.Fatalf("UpdateHostTaskOwned(empty owner) = %v, want ErrConflict", err)
+	}
+	if err := s.UpdateHostTaskOwned(ctx, &HostTask{ID: "missing"}, "worker-1"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("UpdateHostTaskOwned(missing) = %v, want ErrConflict", err)
+	}
+
+	task := &HostTask{
+		ID: "owned-1", Cluster: "c1", Member: "node-a", Type: "x",
+		State: HostTaskDispatched, LeaseOwner: "worker-1", LeaseUntil: now.Add(time.Minute),
+		Attempt: 1, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := s.CreateHostTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	task.State = HostTaskRunning
+	task.UpdatedAt = time.Time{} // verify zero UpdatedAt gets populated
+	if err := s.UpdateHostTaskOwned(ctx, task, "worker-1"); err != nil {
+		t.Fatalf("UpdateHostTaskOwned(match) error = %v", err)
+	}
+	if task.UpdatedAt.IsZero() {
+		t.Fatal("UpdateHostTaskOwned did not populate zero UpdatedAt")
+	}
+	if err := s.UpdateHostTaskOwned(ctx, task, "worker-2"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("UpdateHostTaskOwned(wrong owner) = %v, want ErrConflict", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateHostTaskOwned(ctx, task, "worker-1"); err == nil {
+		t.Fatal("UpdateHostTaskOwned(closed store) expected error")
+	}
+}

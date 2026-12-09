@@ -766,3 +766,25 @@ func TestEventSinkOnTerminalStatus(t *testing.T) {
 		t.Fatalf("events = %v", events)
 	}
 }
+
+func TestLateProgressCallbackCannotResurrectTerminalMigration(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, &incusfake.Server{Instance: runningContainer("web")}, &incusfake.Server{})
+
+	migration, err := f.service.Submit(ctx, moveRequest("web"))
+	if err != nil {
+		t.Fatalf("Submit() error = %v", err)
+	}
+	f.service.Wait()
+
+	tracker := &progressTracker{service: f.service, id: migration.ID}
+	tracker.update(ctx, api.Operation{Metadata: map[string]any{"block_progress": "late 99%"}})
+
+	got, err := f.service.Get(ctx, migration.ID)
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if got.Status != StatusDone || got.Progress != "complete" {
+		t.Fatalf("migration after late progress = %#v, want done/complete", got)
+	}
+}
