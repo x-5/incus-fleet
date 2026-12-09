@@ -100,12 +100,12 @@ func runHealthcheck(target string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil) //nolint:gosec // operator-configured local healthcheck URL
 	if err != nil {
 		return fmt.Errorf("healthcheck: %w", err)
 	}
 	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := client.Do(req) //nolint:gosec // operator-configured local healthcheck URL
 	if err != nil {
 		return fmt.Errorf("healthcheck: %w", err)
 	}

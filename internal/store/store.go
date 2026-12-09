@@ -218,7 +218,7 @@ func (s *SQLStore) UpdateMigration(ctx context.Context, migration *Migration) er
 	}
 	if n == 0 {
 		var exists int
-		err := s.db.QueryRowContext(ctx, s.rebind(`SELECT 1 FROM migrations WHERE id = ?`), migration.ID).Scan(&exists)
+		err := s.db.QueryRowContext(ctx, s.rebind(`SELECT 1 FROM migrations WHERE id = ?`), migration.ID).Scan(&exists) //nolint:gosec // query is a constant; rebind only swaps placeholders
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
