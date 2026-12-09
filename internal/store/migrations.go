@@ -307,7 +307,7 @@ func (s *SQLStore) migrate(ctx context.Context) error {
 //     instead mark an incomplete schema as done.
 //
 // Concurrency is handled by the same idempotency: both instances may run the
-// statements, and the version insert uses INSERT OR IGNORE so the loser is a
+// statements, and the version insert uses ON CONFLICT (version) DO NOTHING so the loser is a
 // no-op rather than a primary-key error.
 func (s *SQLStore) applyMigration(ctx context.Context, migration schemaMigration) error {
 	for _, column := range migration.addColumns {
@@ -335,7 +335,7 @@ func (s *SQLStore) applyMigration(ctx context.Context, migration schemaMigration
 		}
 	}
 
-	if _, err := s.db.ExecContext(ctx, s.rebind(`INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`),
+	if _, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?) ON CONFLICT (version) DO NOTHING`),
 		migration.version, time.Now().UTC().UnixNano()); err != nil {
 		return fmt.Errorf("store: record migration %d: %w", migration.version, err)
 	}
@@ -348,7 +348,7 @@ func (s *SQLStore) applyMigration(ctx context.Context, migration schemaMigration
 // through the information_schema fallback below.
 func (s *SQLStore) columnExists(ctx context.Context, table, column string) (bool, error) {
 	if s.driver == "postgres" {
-		const query = `SELECT COUNT(*) FROM information_schema.columns WHERE table_name = $1 AND column_name = $2`
+		const query = `SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2`
 		var count int
 		if err := s.db.QueryRowContext(ctx, query, table, column).Scan(&count); err != nil {
 			return false, err
