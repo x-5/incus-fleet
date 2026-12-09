@@ -108,6 +108,9 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger, opts ...O
 	for _, opt := range opts {
 		opt(&o)
 	}
+	if cfg.Server.DisableUI {
+		o.staticFS = nil
+	}
 
 	// instanceOwner identifies this fleet instance across restarts. It must be
 	// stable (hostname, or the configured HA worker id) so that a restart can

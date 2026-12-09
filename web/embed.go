@@ -1,10 +1,16 @@
+//go:build !noui
+
 // Package web embeds the built frontend assets.
 package web
 
-import "embed"
+import (
+	"embed"
+	"io/fs"
+)
+
+//go:embed all:dist
+var embeddedFiles embed.FS
 
 // Files contains the production frontend build. The dist directory is kept in
 // the repository with a .gitkeep placeholder so this package always compiles.
-//
-//go:embed all:dist
-var Files embed.FS
+var Files fs.FS = embeddedFiles

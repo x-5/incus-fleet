@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/mickeyzzc/incus-fleet/internal/app"
 	"github.com/mickeyzzc/incus-fleet/internal/config"
@@ -28,10 +31,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if defaultConfig == "" {
 		defaultConfig = "/etc/incus-fleet/config.yaml"
 	}
+	defaultHealthURL := strings.TrimSpace(os.Getenv("INCUS_FLEET_HEALTH_URL"))
+	if defaultHealthURL == "" {
+		defaultHealthURL = "http://127.0.0.1:8080/api/v1/healthz"
+	}
 
 	configPath := flags.String("config", defaultConfig, "path to the YAML configuration file")
 	showVersion := flags.Bool("version", false, "print version and exit")
 	check := flags.Bool("check", false, "validate configuration and exit")
+	healthcheck := flags.Bool("healthcheck", false, "probe the health endpoint and exit")
+	healthURL := flags.String("health-url", defaultHealthURL, "URL probed by -healthcheck")
 
 	if err := flags.Parse(args); err != nil {
 		return 2
@@ -39,6 +48,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	if *showVersion {
 		_, _ = fmt.Fprintf(stdout, "incus-fleet %s (commit %s, built %s)\n", version.Version, version.Commit, version.BuildDate)
+		return 0
+	}
+
+	if *healthcheck {
+		if err := runHealthcheck(*healthURL); err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
+			return 1
+		}
 		return 0
 	}
 
@@ -77,6 +94,28 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	logger.Info("server stopped cleanly")
 	return 0
+}
+
+func runHealthcheck(target string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return fmt.Errorf("healthcheck: %w", err)
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("healthcheck: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("healthcheck: unexpected status %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func parseLevel(level string) slog.Level {

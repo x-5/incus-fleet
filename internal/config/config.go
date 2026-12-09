@@ -252,6 +252,9 @@ type Server struct {
 	Listen    string `yaml:"listen"`
 	AuthToken string `yaml:"auth_token"`
 	LogLevel  string `yaml:"log_level"`
+	// DisableUI turns off the embedded SPA handler so the server exposes only
+	// API, plugin proxy, and mesh endpoints (for panel-separated deployments).
+	DisableUI bool `yaml:"disable_ui"`
 
 	// BootstrapAdminUsername and BootstrapAdminPassword create the first
 	// administrator on startup when no local account exists yet. They exist so a
@@ -323,6 +326,9 @@ func (c *Config) applyEnv() {
 	if v := os.Getenv("INCUS_FLEET_LOG_LEVEL"); v != "" {
 		c.Server.LogLevel = v
 	}
+	if v := os.Getenv("INCUS_FLEET_DISABLE_UI"); v != "" {
+		c.Server.DisableUI = v == "1" || strings.EqualFold(v, "true")
+	}
 	if v := os.Getenv("INCUS_FLEET_BOOTSTRAP_ADMIN_USERNAME"); v != "" {
 		c.Server.BootstrapAdminUsername = v
 	}
@@ -334,6 +340,15 @@ func (c *Config) applyEnv() {
 	}
 	if v := os.Getenv("INCUS_FLEET_DATABASE_DSN"); v != "" {
 		c.Database.DSN = v
+	}
+	if v := os.Getenv("INCUS_FLEET_HA_ENABLED"); v != "" {
+		c.HA.Enabled = v == "1" || strings.EqualFold(v, "true")
+	}
+	if v := os.Getenv("INCUS_FLEET_HA_WORKER_ID"); v != "" {
+		c.HA.WorkerID = v
+	}
+	if v := os.Getenv("INCUS_FLEET_UNATTENDED_WORK_DIR"); v != "" {
+		c.Unattended.WorkDir = v
 	}
 	if v := os.Getenv("INCUS_FLEET_NODE_ACCESS_MODE"); v != "" {
 		c.NodeAccess.Mode = v

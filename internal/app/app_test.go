@@ -881,3 +881,29 @@ func TestCloseWaitsForInFlightMigrations(t *testing.T) {
 		t.Fatalf("migration status after Close() = %q, want %q", got.Status, migrations.StatusDone)
 	}
 }
+
+func TestDisableUIServesAPIOnly(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Server.DisableUI = true
+
+	application, err := New(context.Background(), cfg, testLogger(),
+		WithStaticFS(staticFS()),
+		WithDialer(testDialer(&incusfake.Server{}, &incusfake.Server{})),
+	)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer func() { _ = application.Close() }()
+
+	rootRec := httptest.NewRecorder()
+	application.Handler().ServeHTTP(rootRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rootRec.Code != http.StatusNotFound {
+		t.Fatalf("GET / status = %d, want 404 when DisableUI is true", rootRec.Code)
+	}
+
+	healthRec := httptest.NewRecorder()
+	application.Handler().ServeHTTP(healthRec, httptest.NewRequest(http.MethodGet, "/api/v1/healthz", nil))
+	if healthRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/healthz status = %d, want 200", healthRec.Code)
+	}
+}

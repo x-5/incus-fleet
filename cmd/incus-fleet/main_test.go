@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,6 +63,33 @@ func TestRunCheck(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "configuration valid: 1 cluster(s)") {
 		t.Fatalf("stdout = %q", stdout.String())
+	}
+}
+
+func TestRunHealthcheck(t *testing.T) {
+	status := http.StatusOK
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+	}))
+	defer srv.Close()
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"-healthcheck", "-health-url", srv.URL}, &stdout, &stderr); code != 0 {
+		t.Fatalf("healthcheck OK code = %d stderr = %s", code, stderr.String())
+	}
+
+	status = http.StatusServiceUnavailable
+	stderr.Reset()
+	if code := run([]string{"-healthcheck", "-health-url", srv.URL}, &stdout, &stderr); code != 1 {
+		t.Fatalf("healthcheck 503 code = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "503") {
+		t.Fatalf("stderr = %q, want status 503", stderr.String())
+	}
+
+	stderr.Reset()
+	if code := run([]string{"-healthcheck", "-health-url", "://bad-url"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("healthcheck bad url code = %d, want 1", code)
 	}
 }
 

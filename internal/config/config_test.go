@@ -786,3 +786,24 @@ func TestValidateRejectsBadLogLevelDriverAndNodeMode(t *testing.T) {
 		t.Fatalf("Validate() error = %v, want node_access.mode rejection", err)
 	}
 }
+
+func TestContainerAndK3sEnvOverrides(t *testing.T) {
+	t.Setenv("INCUS_FLEET_DISABLE_UI", "true")
+	t.Setenv("INCUS_FLEET_HA_ENABLED", "1")
+	t.Setenv("INCUS_FLEET_HA_WORKER_ID", "k3s-center-0")
+	t.Setenv("INCUS_FLEET_UNATTENDED_WORK_DIR", "/tmp/unattended")
+
+	cfg := minimalConfig()
+	cfg.applyEnv()
+	cfg.applyDefaults()
+
+	if !cfg.Server.DisableUI {
+		t.Fatal("Server.DisableUI = false, want true")
+	}
+	if !cfg.HA.Enabled || cfg.HA.WorkerID != "k3s-center-0" {
+		t.Fatalf("HA = %#v, want enabled with worker k3s-center-0", cfg.HA)
+	}
+	if cfg.Unattended.WorkDir != "/tmp/unattended" {
+		t.Fatalf("Unattended.WorkDir = %q, want /tmp/unattended", cfg.Unattended.WorkDir)
+	}
+}
