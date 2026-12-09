@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -255,6 +256,11 @@ func (a *API) proxyPlugin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !canAccessPlugin(r.Context(), entry) {
+		writeError(w, http.StatusForbidden, "forbidden", "insufficient role for this plugin")
+		return
+	}
+
 	target, err := url.Parse(entry.Upstream)
 	if err != nil || target.Host == "" {
 		writeError(w, http.StatusBadGateway, "bad_upstream", "plugin upstream is not a valid URL")
@@ -282,6 +288,65 @@ func (a *API) proxyPlugin(w http.ResponseWriter, r *http.Request) {
 	proxy.ServeHTTP(w, r)
 }
 
+// roleRank orders the built-in fleet roles from least to most privileged.
+func roleRank(role auth.Role) (int, bool) {
+	switch role {
+	case "", auth.RoleViewer:
+		return 1, true
+	case auth.RoleOperator:
+		return 2, true
+	case auth.RoleAdmin:
+		return 3, true
+	default:
+		return 0, false
+	}
+}
+
+// requiredPluginRole returns the strictest role declared across entry.Role and
+// entry.UI.RequiresRole. An unrecognized non-empty role fails closed.
+func requiredPluginRole(entry config.PluginEntry) (int, bool) {
+	baseRank, ok := roleRank(auth.Role(strings.TrimSpace(entry.Role)))
+	if !ok {
+		return 0, false
+	}
+	uiRank, ok := roleRank(auth.Role(strings.TrimSpace(entry.UI.RequiresRole)))
+	if !ok {
+		return 0, false
+	}
+	if uiRank > baseRank {
+		return uiRank, true
+	}
+
+	return baseRank, true
+}
+
+// canAccessPlugin enforces the plugin's minimum role for both browser sessions
+// and API token principals.
+func canAccessPlugin(ctx context.Context, entry config.PluginEntry) bool {
+	required, ok := requiredPluginRole(entry)
+	if !ok {
+		return false
+	}
+
+	if session, hasSession := sessionFromContext(ctx); hasSession {
+		if session.Role == "" {
+			return false
+		}
+		have, valid := roleRank(session.Role)
+
+		return valid && have >= required
+	}
+	if principal, hasPrincipal := principalFromContext(ctx); hasPrincipal {
+		if required <= 1 {
+			return principal.HasScope(auth.ScopeReadPlugins)
+		}
+
+		return principal.HasScope(auth.ScopeManagePlugins)
+	}
+
+	return false
+}
+
 // matchPlugin finds the longest configured prefix matching path and returns the
 // entry plus the matched prefix.
 func (a *API) matchPlugin(path string) (config.PluginEntry, string, bool) {
@@ -296,7 +361,8 @@ func (a *API) matchPlugin(path string) (config.PluginEntry, string, bool) {
 			continue
 		}
 		for _, candidate := range pluginPrefixes(entry) {
-			if candidate == "" || !strings.HasPrefix(path, candidate) {
+			candidate = strings.TrimRight(candidate, "/")
+			if candidate == "" || !hasPathPrefix(path, candidate) {
 				continue
 			}
 			if !found || len(candidate) > len(prefix) {
@@ -308,11 +374,23 @@ func (a *API) matchPlugin(path string) (config.PluginEntry, string, bool) {
 	return best, prefix, found
 }
 
+// hasPathPrefix reports whether path equals prefix or starts with prefix
+// followed by a path separator, preventing prefix collisions such as vm
+// matching vmlogs.
+func hasPathPrefix(path, prefix string) bool {
+	return path == prefix || strings.HasPrefix(path, prefix+"/")
+}
+
 // pluginPrefixes lists the fleet-side path prefixes that map to one plugin.
 // Only the dedicated /plugin-ui/<id> namespace is served; the declared UI path
 // is a client-side route that renders the proxied content inside the SPA.
 func pluginPrefixes(entry config.PluginEntry) []string {
-	return []string{"/plugin-ui/" + entry.ID}
+	id := strings.TrimSpace(entry.ID)
+	if id == "" {
+		return nil
+	}
+
+	return []string{"/plugin-ui/" + id}
 }
 
 func trimPrefixPath(path, prefix string) string {

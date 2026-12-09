@@ -620,3 +620,176 @@ func TestTokenEndpointsForNonAdmin(t *testing.T) {
 		t.Fatalf("viewer revoke unknown = %d, want 404", rec.Code)
 	}
 }
+
+func TestPluginProxyEnforcesRole(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("proxied"))
+	}))
+	defer upstream.Close()
+
+	f, authn, adapter := scopedAuthFixture(t, nil, func(d *Deps) {
+		d.Plugins = config.PluginsConfig{
+			Enabled: true,
+			Dir:     "data/plugins",
+			Entries: []config.PluginEntry{
+				{
+					ID: "viewer-plug", Enabled: true, Upstream: upstream.URL, Role: "viewer",
+					UI: config.PluginUIManifest{Path: "/plugin-ui/viewer-plug", RequiresRole: "viewer"},
+				},
+				{
+					ID: "op-role-plug", Enabled: true, Upstream: upstream.URL, Role: "operator",
+					UI: config.PluginUIManifest{Path: "/plugin-ui/op-role-plug", RequiresRole: "viewer"},
+				},
+				{
+					ID: "op-ui-plug", Enabled: true, Upstream: upstream.URL, Role: "viewer",
+					UI: config.PluginUIManifest{Path: "/plugin-ui/op-ui-plug", RequiresRole: "operator"},
+				},
+				{
+					ID: "admin-plug", Enabled: true, Upstream: upstream.URL, Role: "admin",
+					UI: config.PluginUIManifest{Path: "/plugin-ui/admin-plug", RequiresRole: "admin"},
+				},
+				{
+					ID: "invalid-role-plug", Enabled: true, Upstream: upstream.URL, Role: "superuser",
+				},
+			},
+		}
+	})
+
+	seedAccount(t, adapter, "u-viewer", "viewer", auth.RoleViewer)
+	seedAccount(t, adapter, "u-operator", "operator", auth.RoleOperator)
+	seedAccount(t, adapter, "u-admin", "admin", auth.RoleAdmin)
+
+	viewerCookie := f.loginAs(t, "viewer", "correct-horse-9")
+	operatorCookie := f.loginAs(t, "operator", "correct-horse-9")
+	adminCookie := f.loginAs(t, "admin", "correct-horse-9")
+
+	_, readPluginsToken := mintToken(t, authn, "u-admin", "admin", auth.ScopeReadPlugins)
+	_, managePluginsToken := mintToken(t, authn, "u-admin", "admin", auth.ScopeReadPlugins, auth.ScopeManagePlugins)
+
+	cases := []struct {
+		name   string
+		plugin string
+		cookie *http.Cookie
+		bearer string
+		want   int
+	}{
+		{"viewer to viewer plugin", "viewer-plug", viewerCookie, "", http.StatusOK},
+		{"viewer to operator role plugin", "op-role-plug", viewerCookie, "", http.StatusForbidden},
+		{"viewer to operator ui plugin", "op-ui-plug", viewerCookie, "", http.StatusForbidden},
+		{"viewer to admin plugin", "admin-plug", viewerCookie, "", http.StatusForbidden},
+		{"viewer to invalid role plugin", "invalid-role-plug", viewerCookie, "", http.StatusForbidden},
+
+		{"operator to viewer plugin", "viewer-plug", operatorCookie, "", http.StatusOK},
+		{"operator to operator role plugin", "op-role-plug", operatorCookie, "", http.StatusOK},
+		{"operator to operator ui plugin", "op-ui-plug", operatorCookie, "", http.StatusOK},
+		{"operator to admin plugin", "admin-plug", operatorCookie, "", http.StatusForbidden},
+		{"operator to invalid role plugin", "invalid-role-plug", operatorCookie, "", http.StatusForbidden},
+
+		{"admin to viewer plugin", "viewer-plug", adminCookie, "", http.StatusOK},
+		{"admin to operator role plugin", "op-role-plug", adminCookie, "", http.StatusOK},
+		{"admin to operator ui plugin", "op-ui-plug", adminCookie, "", http.StatusOK},
+		{"admin to admin plugin", "admin-plug", adminCookie, "", http.StatusOK},
+		{"admin to invalid role plugin", "invalid-role-plug", adminCookie, "", http.StatusForbidden},
+
+		{"read:plugins token to viewer plugin", "viewer-plug", nil, readPluginsToken, http.StatusOK},
+		{"read:plugins token to operator plugin", "op-role-plug", nil, readPluginsToken, http.StatusForbidden},
+		{"read:plugins token to admin plugin", "admin-plug", nil, readPluginsToken, http.StatusForbidden},
+		{"manage:plugins token to operator plugin", "op-role-plug", nil, managePluginsToken, http.StatusOK},
+		{"manage:plugins token to admin plugin", "admin-plug", nil, managePluginsToken, http.StatusOK},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := f.request(t, http.MethodGet, "/plugin-ui/"+tc.plugin+"/index.html", nil, tc.cookie, tc.bearer)
+			if rec.Code != tc.want {
+				t.Fatalf("proxy /plugin-ui/%s = %d body=%s, want %d", tc.plugin, rec.Code, rec.Body.String(), tc.want)
+			}
+		})
+	}
+
+	// Cover fail-closed helper branches directly.
+	viewerEntry := config.PluginEntry{ID: "v", Role: "viewer"}
+	if canAccessPlugin(context.Background(), viewerEntry) {
+		t.Fatal("empty context must not access plugin")
+	}
+	if canAccessPlugin(withSession(context.Background(), auth.Session{}), viewerEntry) {
+		t.Fatal("empty role session must not access plugin")
+	}
+	if _, ok := requiredPluginRole(config.PluginEntry{ID: "bad-ui", Role: "viewer", UI: config.PluginUIManifest{RequiresRole: "root"}}); ok {
+		t.Fatal("invalid ui.requires_role must fail closed")
+	}
+}
+
+func TestPluginProxyPrefixBoundary(t *testing.T) {
+	var vmPath, vmlogsPath string
+	vmUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		vmPath = r.URL.Path
+		_, _ = w.Write([]byte("vm"))
+	}))
+	defer vmUpstream.Close()
+
+	vmlogsUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		vmlogsPath = r.URL.Path
+		_, _ = w.Write([]byte("vmlogs"))
+	}))
+	defer vmlogsUpstream.Close()
+
+	// vm is enabled while vmlogs is disabled; requests to /plugin-ui/vmlogs
+	// must never fall through to vm.
+	f := newAPIFixtureWithDeps(t, &incusfake.Server{}, &incusfake.Server{}, nil, func(d *Deps) {
+		d.Plugins = config.PluginsConfig{
+			Enabled: true,
+			Dir:     "data/plugins",
+			Entries: []config.PluginEntry{
+				{ID: "", Enabled: true, Upstream: vmUpstream.URL, Role: "viewer"},
+				{ID: "vm", Enabled: true, Upstream: vmUpstream.URL, Role: "viewer"},
+				{ID: "vmlogs", Enabled: false, Upstream: vmlogsUpstream.URL, Role: "viewer"},
+			},
+		}
+	})
+	cookie := f.login(t)
+
+	for _, path := range []string{"/plugin-ui/vmlogs", "/plugin-ui/vmlogs/select", "/plugin-ui/vm-extra/query"} {
+		rec := f.request(t, http.MethodGet, path, nil, cookie, "")
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s = %d body=%s, want 404", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Exact prefix without trailing slash and nested paths both route to vm.
+	for _, tc := range []struct {
+		reqPath  string
+		wantPath string
+	}{
+		{"/plugin-ui/vm", "/"},
+		{"/plugin-ui/vm/", "/"},
+		{"/plugin-ui/vm/api/v1/query", "/api/v1/query"},
+	} {
+		vmPath = ""
+		rec := f.request(t, http.MethodGet, tc.reqPath, nil, cookie, "")
+		if rec.Code != http.StatusOK || rec.Body.String() != "vm" || vmPath != tc.wantPath {
+			t.Fatalf("GET %s = %d body=%q upstream=%q, want 200 vm %q", tc.reqPath, rec.Code, rec.Body.String(), vmPath, tc.wantPath)
+		}
+	}
+
+	// When both vm and vmlogs are enabled, each receives only its own namespace.
+	fBoth := newAPIFixtureWithDeps(t, &incusfake.Server{}, &incusfake.Server{}, nil, func(d *Deps) {
+		d.Plugins = config.PluginsConfig{
+			Enabled: true,
+			Dir:     "data/plugins",
+			Entries: []config.PluginEntry{
+				{ID: "vm", Enabled: true, Upstream: vmUpstream.URL, Role: "viewer"},
+				{ID: "vmlogs", Enabled: true, Upstream: vmlogsUpstream.URL, Role: "viewer"},
+			},
+		}
+	})
+	bothCookie := fBoth.login(t)
+
+	vmPath, vmlogsPath = "", ""
+	if rec := fBoth.request(t, http.MethodGet, "/plugin-ui/vmlogs/select/logsql", nil, bothCookie, ""); rec.Code != http.StatusOK || rec.Body.String() != "vmlogs" || vmlogsPath != "/select/logsql" || vmPath != "" {
+		t.Fatalf("vmlogs route = %d body=%q vmlogsPath=%q vmPath=%q", rec.Code, rec.Body.String(), vmlogsPath, vmPath)
+	}
+	if rec := fBoth.request(t, http.MethodGet, "/plugin-ui/vmlogs2/select", nil, bothCookie, ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("vmlogs2 prefix collision = %d, want 404", rec.Code)
+	}
+}
